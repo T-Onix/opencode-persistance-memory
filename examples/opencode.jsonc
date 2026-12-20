@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "github:T-Onix/opencode-persistance-memory",
+      "options": {
+        "enabled": true,
+        "autoLearn": true,
+        "projectMemory": true,
+        "contextBudget": 3200
+      }
+    }
+  ]
+}

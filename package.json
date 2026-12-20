@@ -1,0 +1,56 @@
+{
+  "name": "opencode-persistance-memory",
+  "version": "0.1.0",
+  "description": "Local-first persistent memory for OpenCode agents, isolated per agent and project.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/T-Onix/opencode-persistance-memory.git"
+  },
+  "homepage": "https://github.com/T-Onix/opencode-persistance-memory#readme",
+  "bugs": {
+    "url": "https://github.com/T-Onix/opencode-persistance-memory/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsx --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.4"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opentui/core": "^0.9.17",
+    "@opentui/solid": "^0.9.17",
+    "@types/node": "^22.19.0",
+    "solid-js": "^1.9.17",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "memory",
+    "persistent-memory",
+    "agent-memory",
+    "local-first"
+  ]
+}

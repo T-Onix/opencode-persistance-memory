@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { MemoryStore } from "../src/memory-store.ts";
+
+async function fixture() {
+  const root = await mkdtemp(path.join(tmpdir(), "opm-memory-test-"));
+  const store = new MemoryStore({ rootDir: root });
+  await store.initialize();
+  return { root, store, cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+
+test("agent memory is isolated and shared memory is deliberately visible", async () => {
+  const f = await fixture();
+  try {
+    await f.store.add({ agentId: "hunter" }, {
+      scope: "agent", type: "lesson", title: "Recon workflow", content: "Use passive DNS before active probing.", source: "agent_verified", confidence: "verified",
+    });
+    const hunter = await f.store.search({ agentId: "hunter" }, { query: "passive DNS" });
+    const build = await f.store.search({ agentId: "build" }, { query: "passive DNS" });
+    assert.equal(hunter.length, 1);
+    assert.equal(build.length, 0);
+    assert.equal((await f.store.read({ agentId: "hunter" }, hunter[0]!.entry.id))?.entry.id, hunter[0]!.entry.id);
+    assert.equal(await f.store.read({ agentId: "build" }, hunter[0]!.entry.id), undefined);
+
+    await f.store.add({ agentId: "hunter" }, {
+      scope: "shared", type: "preference", content: "Prefer concise explanations.", source: "user_direct", confidence: "explicit",
+    });
+    const buildShared = await f.store.search({ agentId: "build" }, { query: "concise explanations" });
+    assert.equal(buildShared.length, 1);
+    assert.equal(buildShared[0]?.scope, "shared");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("project memory is isolated by project and by agent", async () => {
+  const f = await fixture();
+  try {
+    const projectA = path.join(f.root, "work", "alpha");
+    const projectB = path.join(f.root, "work", "beta");
+    await f.store.add({ agentId: "hunter", projectRoot: projectA }, {
+      scope: "project", type: "fact", content: "Alpha uses a GraphQL API.",
+    });
+    assert.equal((await f.store.search({ agentId: "hunter", projectRoot: projectA }, { query: "GraphQL" })).length, 1);
+    assert.equal((await f.store.search({ agentId: "hunter", projectRoot: projectB }, { query: "GraphQL" })).length, 0);
+    assert.equal((await f.store.search({ agentId: "build", projectRoot: projectA }, { query: "GraphQL" })).length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("project-shared memory can be intentionally shared between agents", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter", projectRoot: "/tmp/shared-project" };
+    await f.store.add(context, { scope: "project_shared", type: "decision", content: "This project uses PostgreSQL." });
+    const result = await f.store.search({ agentId: "build", projectRoot: "/tmp/shared-project" }, { query: "PostgreSQL" });
+    assert.equal(result.length, 1);
+    assert.equal(result[0]?.scope, "project_shared");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("exact duplicates are not written twice", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "build" };
+    const first = await f.store.add(context, { scope: "agent", type: "rule", content: "Never commit credentials." });
+    const second = await f.store.add(context, { scope: "agent", type: "rule", content: "Never commit credentials." });
+    assert.equal(first.created, true);
+    assert.equal(second.created, false);
+    assert.equal(second.duplicateOf, first.entry.id);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("secret-like content is rejected before it reaches disk", async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(
+      f.store.add({ agentId: "build" }, {
+        scope: "agent", type: "fact", content: "Remember the staging host.", title: "password=1234567890abcdef",
+      }),
+      /appears to contain/,
+    );
+    const results = await f.store.list({ agentId: "build" });
+    assert.equal(results.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("update, pin and forget operate on the selected agent's memory only", async () => {
+  const f = await fixture();
+  try {
+    const hunter = { agentId: "hunter" };
+    const build = { agentId: "build" };
+    const saved = await f.store.add(hunter, { scope: "agent", type: "lesson", content: "Use curl -I for header checks." });
+    const changed = await f.store.update(hunter, { id: saved.entry.id, content: "Use curl -svI for detailed header checks." });
+    assert.equal(changed.entry.content, "Use curl -svI for detailed header checks.");
+    await f.store.pin(hunter, saved.entry.id, true);
+    assert.equal((await f.store.list(hunter))[0]?.entry.pinned, true);
+    assert.equal((await f.store.forget(build, saved.entry.id)).removed, 0);
+    assert.equal((await f.store.forget(hunter, saved.entry.id)).removed, 1);
+    assert.equal((await f.store.list(hunter)).length, 0);
+    const history = await readFile(path.join(f.root, "archive", "history.md"), "utf8");
+    assert.match(history, /Use curl -I for header checks/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("human-written Markdown outside managed blocks is preserved and searchable", async () => {
+  const f = await fixture();
+  try {
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, "# Hunter notes\n\n## Manual note\nPrefer low-noise recon.\n", "utf8");
+    const results = await f.store.search({ agentId: "hunter" }, { query: "low-noise recon" });
+    assert.equal(results.length, 1);
+    assert.equal(results[0]?.entry.id, "manual-notes");
+    await f.store.add({ agentId: "hunter" }, { scope: "agent", type: "lesson", content: "Rate-limit active checks." });
+    const after = await readFile(file, "utf8");
+    assert.match(after, /Prefer low-noise recon/);
+    assert.match(after, /Rate-limit active checks/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("changing a memory type moves it into the correct category file", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await f.store.add(context, {
+      scope: "agent",
+      type: "lesson",
+      content: "Keep the recon output low-noise.",
+    });
+    const updated = await f.store.update(context, {
+      id: saved.entry.id,
+      type: "rule",
+      content: "Always keep recon output low-noise.",
+    });
+    assert.equal(updated.entry.type, "rule");
+    assert.match(updated.filePath, /STANDING\.md$/);
+    const oldFile = await readFile(path.join(f.root, "agents", "hunter", "MEMORY.md"), "utf8");
+    const newFile = await readFile(path.join(f.root, "agents", "hunter", "STANDING.md"), "utf8");
+    assert.doesNotMatch(oldFile, new RegExp(saved.entry.id));
+    assert.match(newFile, new RegExp(saved.entry.id));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("project scope accepts all memory categories without leaking to other agents", async () => {
+  const f = await fixture();
+  try {
+    const projectRoot = path.join(f.root, "projects", "opm");
+    const context = { agentId: "build", projectRoot };
+    await f.store.add(context, {
+      scope: "project",
+      type: "rule",
+      content: "Never edit generated files in this repository.",
+    });
+    const own = await f.store.search(context, { query: "generated files" });
+    const other = await f.store.search({ agentId: "hunter", projectRoot }, { query: "generated files" });
+    assert.equal(own.length, 1);
+    assert.equal(other.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+
+test("secret-like manual notes remain on disk but are excluded from retrieval", async () => {
+  const f = await fixture();
+  try {
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, "# Hunter notes\n\n## Temporary note\napi_key=1234567890abcdef1234567890\n", "utf8");
+    assert.equal((await f.store.search({ agentId: "hunter" }, { query: "Temporary note" })).length, 0);
+    assert.equal((await f.store.list({ agentId: "hunter" })).length, 0);
+    await f.store.add({ agentId: "hunter" }, { scope: "agent", type: "lesson", content: "Use passive DNS first." });
+    const preserved = await readFile(file, "utf8");
+    assert.match(preserved, /api_key=1234567890abcdef1234567890/);
+    assert.match(preserved, /Use passive DNS first/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("writes stop at the configured per-file size limit", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "opm-memory-limit-"));
+  const store = new MemoryStore({ rootDir: root, maxFileBytes: 160 });
+  await store.initialize();
+  try {
+    await assert.rejects(
+      store.add({ agentId: "build" }, { scope: "agent", type: "lesson", content: "A memory that cannot fit into the deliberately tiny file budget." }),
+      /Memory file limit reached/,
+    );
+    assert.equal((await store.list({ agentId: "build" })).length, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("same OpenCode project ID shares project memory across worktrees", async () => {
+  const f = await fixture();
+  try {
+    const firstCheckout = { agentId: "build", projectRoot: "/tmp/worktrees/project-a", projectId: "project_123" };
+    const secondCheckout = { agentId: "build", projectRoot: "/tmp/worktrees/project-b", projectId: "project_123" };
+    const unrelatedProject = { agentId: "build", projectRoot: "/tmp/worktrees/project-c", projectId: "project_456" };
+
+    await f.store.add(firstCheckout, {
+      scope: "project",
+      type: "decision",
+      content: "Keep the API client in src/core/api.",
+    });
+
+    assert.equal((await f.store.search(secondCheckout, { query: "API client src core" })).length, 1);
+    assert.equal((await f.store.search(unrelatedProject, { query: "API client src core" })).length, 0);
+    assert.equal((await f.store.search({ ...secondCheckout, agentId: "hunter" }, { query: "API client src core" })).length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("overview reports totals, scopes, agents, projects and types", async () => {
+  const f = await fixture();
+  try {
+    await f.store.add({ agentId: "hunter" }, { scope: "shared", type: "preference", content: "Prefer concise answers.", source: "user_direct", confidence: "explicit" });
+    await f.store.add({ agentId: "build" }, { scope: "agent", type: "rule", content: "Run tests before reporting." });
+    await f.store.add({ agentId: "hunter" }, { scope: "agent", type: "lesson", content: "Use passive DNS first." });
+    await f.store.add({ agentId: "build", projectRoot: "/tmp/opm-overview", projectId: "project_overview" }, { scope: "project", type: "decision", content: "Use PostgreSQL." });
+    await f.store.add({ agentId: "hunter", projectRoot: "/tmp/opm-overview", projectId: "project_overview" }, { scope: "project_shared", type: "fact", content: "The API is GraphQL." });
+
+    const overview = await f.store.overview();
+    assert.equal(overview.entries, 5);
+    assert.equal(overview.bytes > 0, true);
+    assert.deepEqual(overview.scopes, { shared: 1, agent: 2, project: 1, project_shared: 1 });
+    assert.deepEqual(overview.agents.map((row) => row.name).sort(), ["build", "hunter"]);
+    assert.equal(overview.projects, 1);
+    const types = Object.fromEntries(overview.types.map((row) => [row.type, row.count]));
+    assert.equal(types.preference, 1);
+    assert.equal(types.rule, 1);
+    assert.equal(types.lesson, 1);
+    assert.equal(types.decision, 1);
+    assert.equal(types.fact, 1);
+  } finally {
+    await f.cleanup();
+  }
+});

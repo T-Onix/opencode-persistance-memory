@@ -1,0 +1,752 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { cleanMarkdown, checkForSecrets, safeSlug } from "./security.js";
+import { scoreMemory, similarity } from "./ranking.js";
+import type {
+  AddMemoryInput,
+  LocatedEntry,
+  MemoryConfidence,
+  MemoryContext,
+  MemoryDocument,
+  MemoryEntry,
+  MemoryOverview,
+  MemoryScope,
+  MemorySnapshot,
+  MemorySource,
+  MemoryType,
+  SearchOptions,
+  StoreConfig,
+} from "./types.js";
+
+const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
+const ENTRY_OPEN = "<!-- OPM:ENTRY ";
+const ENTRY_CLOSE = "<!-- OPM:END -->";
+const USER_TYPES = new Set<MemoryType>(["preference"]);
+const RULE_TYPES = new Set<MemoryType>(["rule", "correction", "failure"]);
+
+interface FileTarget {
+  scope: MemoryScope;
+  kind: "user" | "standing" | "memory";
+  filePath: string;
+  projectRoot?: string;
+}
+
+interface ParsedMetadata {
+  id: string;
+  title: string;
+  type: MemoryType;
+  tags: string[];
+  importance: number;
+  confidence: MemoryConfidence;
+  source: MemorySource;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AddMemoryResult {
+  entry: MemoryEntry;
+  created: boolean;
+  duplicateOf?: string;
+  scope: MemoryScope;
+}
+
+export interface SearchResult extends LocatedEntry {
+  score: number;
+}
+
+export interface UpdateMemoryInput {
+  id: string;
+  scope?: MemoryScope | "current" | "all";
+  title?: string;
+  content?: string;
+  type?: MemoryType;
+  tags?: string[];
+  importance?: number;
+  confidence?: MemoryConfidence;
+  source?: MemorySource;
+  pinned?: boolean;
+  reason?: string;
+}
+
+export interface ForgetResult {
+  removed: number;
+  ids: string[];
+}
+
+export class MemoryStore {
+  readonly rootDir: string;
+  private readonly maxFileBytes: number;
+  private readonly lockTimeoutMs: number;
+  private readonly staleLockMs: number;
+
+  constructor(config: StoreConfig) {
+    this.rootDir = path.resolve(config.rootDir);
+    this.maxFileBytes = config.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    this.lockTimeoutMs = config.lockTimeoutMs ?? 5_000;
+    this.staleLockMs = config.staleLockMs ?? 30_000;
+  }
+
+  static defaultRoot(): string {
+    const xdg = process.env.XDG_DATA_HOME?.trim();
+    const base = xdg ? path.resolve(xdg) : path.join(homedir(), ".local", "share");
+    return path.join(base, "opencode-persistance-memory");
+  }
+
+  async initialize(): Promise<void> {
+    await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+    await chmod(this.rootDir, 0o700).catch(() => undefined);
+    const dirs = ["shared", "agents", "projects", "archive"];
+    for (const dir of dirs) {
+      const directory = path.join(this.rootDir, dir);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await chmod(directory, 0o700).catch(() => undefined);
+    }
+  }
+
+  async add(context: MemoryContext, input: AddMemoryInput): Promise<AddMemoryResult> {
+    const content = cleanMarkdown(input.content);
+    if (!content) throw new Error("Memory content cannot be empty.");
+    if (content.length > 8_000) throw new Error("Memory content is too long (maximum 8,000 characters).");
+
+    const safety = checkForSecrets([input.title ?? "", ...(input.tags ?? []), content].join("\n"));
+    if (!safety.safe) throw new Error(`Memory was not saved because it appears to contain a ${safety.reason}. Remove the secret and retry.`);
+
+    const target = this.targetFor(context, input.scope, input.type);
+    await this.ensureParent(target.filePath);
+
+    return this.withLock(target.filePath, async () => {
+      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const normalized = normalizeForDuplicate(content);
+      const duplicate = document.entries.find((entry) =>
+        entry.type === input.type && normalizeForDuplicate(entry.content) === normalized,
+      );
+      if (duplicate) return { entry: duplicate, created: false, duplicateOf: duplicate.id, scope: input.scope };
+
+      const nearDuplicate = document.entries.find((entry) => entry.type === input.type && similarity(entry.content, content) >= 0.94);
+      if (nearDuplicate) {
+        return { entry: nearDuplicate, created: false, duplicateOf: nearDuplicate.id, scope: input.scope };
+      }
+
+      const now = new Date().toISOString();
+      const entry: MemoryEntry = {
+        id: `mem_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        title: cleanMarkdown(input.title ?? firstLine(content)).slice(0, 120) || "Untitled memory",
+        content,
+        type: input.type,
+        tags: uniqueStrings(input.tags ?? []).slice(0, 12),
+        importance: clampInteger(input.importance ?? 3, 1, 5),
+        confidence: input.confidence ?? (input.source === "user_direct" || input.source === "user_correction" ? "explicit" : "inferred"),
+        source: input.source ?? "agent_verified",
+        pinned: input.pinned ?? false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      document.entries.push(entry);
+      await this.writeDocument(target.filePath, document);
+      return { entry, created: true, scope: input.scope };
+    });
+  }
+
+  async search(context: MemoryContext, options: SearchOptions): Promise<SearchResult[]> {
+    const targets = this.targetsForSearch(context, options.scope ?? "current");
+    const entries: SearchResult[] = [];
+
+    for (const target of targets) {
+      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      for (const entry of document.entries) {
+        if (!isSafeEntry(entry)) continue;
+        const score = scoreMemory(entry, options.query);
+        if (score > 0) entries.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
+      }
+      if (document.manual.trim() && checkForSecrets(document.manual).safe) {
+        const manualEntry = this.manualAsEntry(document.manual, target);
+        const score = scoreMemory(manualEntry, options.query);
+        if (score > 0) entries.push({ entry: manualEntry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
+      }
+    }
+
+    return entries
+      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.score - a.score || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt))
+      .slice(0, clampInteger(options.limit ?? 6, 1, 20));
+  }
+
+  async read(context: MemoryContext, id: string, scope: SearchOptions["scope"] = "current"): Promise<LocatedEntry | undefined> {
+    for (const target of this.targetsForSearch(context, scope ?? "current")) {
+      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const entry = document.entries.find((candidate) => candidate.id === id && isSafeEntry(candidate));
+      if (entry) {
+        return {
+          entry,
+          scope: target.scope,
+          filePath: target.filePath,
+          ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}),
+        };
+      }
+      if (id === "manual-notes" && document.manual.trim() && checkForSecrets(document.manual).safe) {
+        return {
+          entry: this.manualAsEntry(document.manual, target),
+          scope: target.scope,
+          filePath: target.filePath,
+          ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  async list(context: MemoryContext, scope: SearchOptions["scope"] = "current", limit = 30): Promise<LocatedEntry[]> {
+    const targets = this.targetsForSearch(context, scope ?? "current");
+    const all: LocatedEntry[] = [];
+    for (const target of targets) {
+      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      for (const entry of document.entries) {
+        if (isSafeEntry(entry)) all.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+      }
+      if (document.manual.trim() && checkForSecrets(document.manual).safe) {
+        all.push({ entry: this.manualAsEntry(document.manual, target), scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+      }
+    }
+    return all
+      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.entry.importance - a.entry.importance || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt))
+      .slice(0, clampInteger(limit, 1, 100));
+  }
+
+  async update(context: MemoryContext, input: UpdateMemoryInput): Promise<LocatedEntry> {
+    const candidates = this.targetsForSearch(context, input.scope ?? "current");
+    for (const source of candidates) {
+      const initial = await this.readDocument(source.filePath, this.headingFor(source, context));
+      const initialEntry = initial.entries.find((entry) => entry.id === input.id);
+      if (!initialEntry) continue;
+
+      const destination = input.type ? this.targetFor(context, source.scope, input.type) : source;
+      const outcome = await this.withLocks([source.filePath, destination.filePath], async () => {
+        const sourceDocument = await this.readDocument(source.filePath, this.headingFor(source, context));
+        const sourceIndex = sourceDocument.entries.findIndex((entry) => entry.id === input.id);
+        if (sourceIndex < 0) return undefined;
+
+        const previous = sourceDocument.entries[sourceIndex]!;
+        const content = input.content === undefined ? previous.content : cleanMarkdown(input.content);
+        if (!content) throw new Error("Updated memory content cannot be empty.");
+        if (content.length > 8_000) throw new Error("Updated memory content is too long (maximum 8,000 characters).");
+        const safety = checkForSecrets([input.title ?? previous.title, ...(input.tags ?? previous.tags), content, input.reason ?? ""].join("\n"));
+        if (!safety.safe) throw new Error(`Memory was not updated because it appears to contain a ${safety.reason}.`);
+
+        const next: MemoryEntry = {
+          ...previous,
+          ...(input.title !== undefined ? { title: cleanMarkdown(input.title).slice(0, 120) } : {}),
+          ...(input.content !== undefined ? { content } : {}),
+          ...(input.type !== undefined ? { type: input.type } : {}),
+          ...(input.tags !== undefined ? { tags: uniqueStrings(input.tags).slice(0, 12) } : {}),
+          ...(input.importance !== undefined ? { importance: clampInteger(input.importance, 1, 5) } : {}),
+          ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+          ...(input.source !== undefined ? { source: input.source } : {}),
+          ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+
+        const destinationDocument = source.filePath === destination.filePath
+          ? sourceDocument
+          : await this.readDocument(destination.filePath, this.headingFor(destination, context));
+        const duplicate = destinationDocument.entries.find((entry) =>
+          entry.id !== previous.id && entry.type === next.type && normalizeForDuplicate(entry.content) === normalizeForDuplicate(next.content),
+        );
+        if (duplicate) throw new Error(`Update would duplicate ${duplicate.id}; update that memory instead.`);
+
+        const nearDuplicate = destinationDocument.entries.find((entry) =>
+          entry.id !== previous.id && entry.type === next.type && similarity(entry.content, next.content) >= 0.94,
+        );
+        if (nearDuplicate) throw new Error(`Update is too similar to ${nearDuplicate.id}; update that memory instead.`);
+
+        if (source.filePath === destination.filePath) {
+          sourceDocument.entries[sourceIndex] = next;
+          await this.writeDocument(source.filePath, sourceDocument);
+        } else {
+          sourceDocument.entries.splice(sourceIndex, 1);
+          destinationDocument.entries.push(next);
+          await this.writeDocument(source.filePath, sourceDocument);
+          await this.writeDocument(destination.filePath, destinationDocument);
+        }
+
+        return {
+          entry: next,
+          scope: destination.scope,
+          filePath: destination.filePath,
+          ...(destination.projectRoot ? { projectRoot: destination.projectRoot } : {}),
+        } satisfies LocatedEntry;
+      });
+
+      if (outcome) {
+        await this.appendHistory({
+          action: "update",
+          id: initialEntry.id,
+          title: initialEntry.title,
+          reason: input.reason ?? "Updated memory",
+          content: initialEntry.content,
+        });
+        return outcome;
+      }
+    }
+    throw new Error(`Memory ${input.id} was not found in the current agent's accessible memory scopes.`);
+  }
+
+  async forget(context: MemoryContext, id: string, scope: SearchOptions["scope"] = "current"): Promise<ForgetResult> {
+    const targets = this.targetsForSearch(context, scope ?? "current");
+    const removed: string[] = [];
+    for (const target of targets) {
+      const wasRemoved = await this.withLock(target.filePath, async () => {
+        const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+        const before = document.entries.length;
+        document.entries = document.entries.filter((entry) => entry.id !== id);
+        if (document.entries.length === before) return false;
+        await this.writeDocument(target.filePath, document);
+        return true;
+      });
+      if (wasRemoved) removed.push(id);
+    }
+    return { removed: removed.length, ids: removed };
+  }
+
+  async pin(context: MemoryContext, id: string, pinned: boolean, scope: SearchOptions["scope"] = "current"): Promise<LocatedEntry> {
+    return this.update(context, { id, scope, pinned, reason: pinned ? "Pinned memory" : "Unpinned memory" });
+  }
+
+  async snapshot(context: MemoryContext, budgets: { shared: number; agent: number; project: number }): Promise<MemorySnapshot> {
+    const targets = this.targetsForSearch(context, "current");
+    const groups = {
+      sharedUser: [] as string[],
+      sharedRules: [] as string[],
+      sharedFacts: [] as string[],
+      agentUser: [] as string[],
+      agentRules: [] as string[],
+      agentFacts: [] as string[],
+      projectFacts: [] as string[],
+      projectSharedFacts: [] as string[],
+    };
+
+    for (const target of targets) {
+      const doc = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const ranked = [
+        ...doc.entries.filter(isSafeEntry).map((entry) => ({ entry, text: formatEntry(entry) })),
+        ...(doc.manual.trim() && checkForSecrets(doc.manual).safe ? [{ entry: this.manualAsEntry(doc.manual, target), text: doc.manual.trim() }] : []),
+      ].sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.entry.importance - a.entry.importance || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt));
+      const isProject = target.scope === "project" || target.scope === "project_shared";
+      const category = target.kind === "user" ? "User profile" : target.kind === "standing" ? "Standing instructions" : "Knowledge";
+      const fileBudget = isProject
+        ? (target.scope === "project_shared" ? Math.floor(budgets.project * 0.35) : budgets.project)
+        : target.scope === "shared"
+          ? Math.floor(budgets.shared * (target.kind === "user" ? 0.25 : target.kind === "standing" ? 0.35 : 0.40))
+          : Math.floor(budgets.agent * (target.kind === "user" ? 0.20 : target.kind === "standing" ? 0.30 : 0.50));
+      const content = takeBudget(ranked.map((item) => item.text), fileBudget);
+      if (!content) continue;
+      const block = `### ${category}\n${content}`;
+      if (target.scope === "shared") {
+        if (target.kind === "user") groups.sharedUser.push(block);
+        else if (target.kind === "standing") groups.sharedRules.push(block);
+        else groups.sharedFacts.push(block);
+      } else if (target.scope === "agent") {
+        if (target.kind === "user") groups.agentUser.push(block);
+        else if (target.kind === "standing") groups.agentRules.push(block);
+        else groups.agentFacts.push(block);
+      } else if (target.scope === "project") groups.projectFacts.push(block);
+      else groups.projectSharedFacts.push(block);
+    }
+
+    return {
+      sharedUser: groups.sharedUser.join("\n\n"),
+      sharedRules: groups.sharedRules.join("\n\n"),
+      sharedFacts: groups.sharedFacts.join("\n\n"),
+      agentUser: groups.agentUser.join("\n\n"),
+      agentRules: groups.agentRules.join("\n\n"),
+      agentFacts: groups.agentFacts.join("\n\n"),
+      projectFacts: groups.projectFacts.join("\n\n"),
+      projectSharedFacts: groups.projectSharedFacts.join("\n\n"),
+    };
+  }
+
+  async status(context: MemoryContext): Promise<{ rootDir: string; agentId: string; project?: string; counts: Record<string, number> }> {
+    const targets = this.targetsForSearch(context, "current");
+    const counts: Record<string, number> = { shared: 0, agent: 0, project: 0, project_shared: 0 };
+    for (const target of targets) {
+      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      counts[target.scope] = (counts[target.scope] ?? 0) + document.entries.filter(isSafeEntry).length + (document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0);
+    }
+    return {
+      rootDir: this.rootDir,
+      agentId: safeSlug(context.agentId),
+      ...(context.projectRoot ? { project: context.projectRoot } : {}),
+      counts,
+    };
+  }
+
+  async overview(): Promise<MemoryOverview> {
+    const scopes: Record<MemoryScope, number> = { shared: 0, agent: 0, project: 0, project_shared: 0 };
+    const types = new Map<MemoryType, number>();
+    const agents = new Map<string, number>();
+    let bytes = 0;
+    const files = ["USER.md", "STANDING.md", "MEMORY.md"];
+
+    const countFile = async (filePath: string, scope: MemoryScope, agentName?: string) => {
+      const raw = await this.readRaw(filePath);
+      if (!raw) return 0;
+      bytes += Buffer.byteLength(raw, "utf8");
+      const document = this.parseDocument(raw, "");
+      const safeEntries = document.entries.filter(isSafeEntry);
+      for (const entry of safeEntries) types.set(entry.type, (types.get(entry.type) ?? 0) + 1);
+      const manual = document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0;
+      const count = safeEntries.length + manual;
+      scopes[scope] += count;
+      if (agentName) agents.set(agentName, (agents.get(agentName) ?? 0) + count);
+      return count;
+    };
+
+    for (const file of files) await countFile(path.join(this.rootDir, "shared", file), "shared");
+
+    for (const agent of await listDirectories(path.join(this.rootDir, "agents"))) {
+      for (const file of files) await countFile(path.join(this.rootDir, "agents", agent, file), "agent", agent);
+    }
+
+    let projects = 0;
+    for (const project of await listDirectories(path.join(this.rootDir, "projects"))) {
+      let count = await countFile(path.join(this.rootDir, "projects", project, "shared", "MEMORY.md"), "project_shared");
+      for (const agent of await listDirectories(path.join(this.rootDir, "projects", project, "agents"))) {
+        count += await countFile(path.join(this.rootDir, "projects", project, "agents", agent, "MEMORY.md"), "project", agent);
+      }
+      if (count > 0) projects += 1;
+    }
+
+    return {
+      rootDir: this.rootDir,
+      entries: scopes.shared + scopes.agent + scopes.project + scopes.project_shared,
+      bytes,
+      scopes,
+      agents: [...agents.entries()].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).map(([name, entries]) => ({ name, entries })),
+      projects,
+      types: [...types.entries()].sort((a, b) => b[1] - a[1]).map(([type, count]) => ({ type, count })),
+    };
+  }
+
+  private targetsForSearch(context: MemoryContext, scope: SearchOptions["scope"]): FileTarget[] {
+    const all: FileTarget[] = [];
+    const kinds: Array<FileTarget["kind"]> = ["user", "standing", "memory"];
+    const addScope = (targetScope: MemoryScope) => {
+      if (targetScope === "shared") {
+        for (const kind of kinds) all.push({ scope: targetScope, kind, filePath: path.join(this.rootDir, "shared", `${kind === "user" ? "USER" : kind === "standing" ? "STANDING" : "MEMORY"}.md`) });
+      } else if (targetScope === "agent") {
+        for (const kind of kinds) all.push({ scope: targetScope, kind, filePath: path.join(this.rootDir, "agents", safeSlug(context.agentId), `${kind === "user" ? "USER" : kind === "standing" ? "STANDING" : "MEMORY"}.md`) });
+      } else {
+        if (!context.projectRoot) return;
+        const project = this.projectDirectory(context.projectRoot, context.projectId);
+        if (targetScope === "project") {
+          all.push({ scope: "project", kind: "memory", filePath: path.join(project, "agents", safeSlug(context.agentId), "MEMORY.md"), projectRoot: context.projectRoot });
+        } else {
+          all.push({ scope: "project_shared", kind: "memory", filePath: path.join(project, "shared", "MEMORY.md"), projectRoot: context.projectRoot });
+        }
+      }
+    };
+
+    if (!scope || scope === "current" || scope === "all") {
+      addScope("shared");
+      addScope("agent");
+      addScope("project");
+      addScope("project_shared");
+    } else addScope(scope);
+    return all;
+  }
+
+  private targetFor(context: MemoryContext, scope: MemoryScope, type: MemoryType): FileTarget {
+    if (scope === "project" || scope === "project_shared") {
+      const target = this.targetsForSearch(context, scope)[0];
+      if (!target) throw new Error("Project-scoped memory requires an active project directory.");
+      return target;
+    }
+
+    const kind = USER_TYPES.has(type) ? "user" : RULE_TYPES.has(type) ? "standing" : "memory";
+    const target = this.targetsForSearch(context, scope).find((candidate) => candidate.kind === kind);
+    if (!target) throw new Error("Unable to resolve the requested memory scope.");
+    return target;
+  }
+
+  private projectDirectory(projectRoot: string, projectId?: string): string {
+    // Prefer OpenCode's Project.ID so worktrees share project memory.
+    const identity = projectId ? `opencode-project:${projectId}` : path.resolve(projectRoot);
+    const hash = createHash("sha256").update(identity).digest("hex").slice(0, 12);
+    const name = safeSlug(projectId || path.basename(path.resolve(projectRoot)), "project");
+    return path.join(this.rootDir, "projects", `${name}-${hash}`);
+  }
+
+  private headingFor(target: FileTarget, context: MemoryContext): string {
+    if (target.scope === "shared") return `Shared ${target.kind} memory`;
+    if (target.scope === "agent") return `${safeSlug(context.agentId)} ${target.kind} memory`;
+    if (target.scope === "project_shared") return `Shared project memory — ${path.basename(target.projectRoot ?? "project")}`;
+    return `${safeSlug(context.agentId)} project memory — ${path.basename(target.projectRoot ?? "project")}`;
+  }
+
+  private async ensureParent(filePath: string): Promise<void> {
+    const parent = path.dirname(filePath);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await chmod(parent, 0o700).catch(() => undefined);
+  }
+
+  private async readRaw(filePath: string): Promise<string> {
+    try {
+      const info = await stat(filePath);
+      if (info.size > this.maxFileBytes) throw new Error(`Memory file is too large to safely load: ${filePath}`);
+      return await readFile(filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  }
+
+  private async readDocument(filePath: string, heading: string): Promise<MemoryDocument> {
+    return this.parseDocument(await this.readRaw(filePath), heading);
+  }
+
+  private parseDocument(raw: string, heading: string): MemoryDocument {
+    if (!raw) return { heading, manual: "", entries: [] };
+
+    const entries: MemoryEntry[] = [];
+    const pattern = /<!-- OPM:ENTRY (\{[^\n]*\}) -->\n([\s\S]*?)\n<!-- OPM:END -->/g;
+    for (const match of raw.matchAll(pattern)) {
+      try {
+        const metadata = JSON.parse(match[1]!) as ParsedMetadata;
+        const content = cleanMarkdown((match[2] ?? "").replace(/^### [^\n]*\n(?:\n)?/, ""));
+        if (!isValidMetadata(metadata) || !content) continue;
+        entries.push({ ...metadata, content });
+      } catch {
+        // A malformed managed block is left as human text and never executed.
+      }
+    }
+    const manual = raw
+      .replace(pattern, "")
+      .replace(/^\s*# .*\n?/m, "")
+      .replace(/<!-- OPM:MANAGED BELOW -->/g, "")
+      .trim();
+    return { heading, manual, entries };
+  }
+
+  private async writeDocument(filePath: string, document: MemoryDocument): Promise<void> {
+    const lines = [`# ${document.heading}`, "", "<!-- OPM:MANAGED BELOW -->"];
+    if (document.manual.trim()) lines.push("", document.manual.trim());
+    if (document.entries.length) lines.push("");
+    for (const entry of document.entries) {
+      const metadata: ParsedMetadata = {
+        id: entry.id,
+        title: entry.title,
+        type: entry.type,
+        tags: entry.tags,
+        importance: entry.importance,
+        confidence: entry.confidence,
+        source: entry.source,
+        pinned: entry.pinned,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+      };
+      const safeContent = entry.content.replace(/<!--\s*OPM:/gi, "&lt;!-- OPM:");
+      lines.push(`${ENTRY_OPEN}${JSON.stringify(metadata)} -->`, `### ${entry.title.replace(/[\r\n]/g, " ")}`, "", safeContent, ENTRY_CLOSE, "");
+    }
+    const output = `${lines.join("\n").trimEnd()}\n`;
+    if (Buffer.byteLength(output, "utf8") > this.maxFileBytes) {
+      throw new Error(`Memory file limit reached (${this.maxFileBytes} bytes): ${path.basename(filePath)}. Consolidate or remove old entries first.`);
+    }
+    await this.atomicWrite(filePath, output);
+  }
+
+  private async atomicWrite(filePath: string, content: string): Promise<void> {
+    await this.ensureParent(filePath);
+    const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+    const handle = await open(tempPath, "wx", 0o600);
+    try {
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
+    await handle.close();
+    try {
+      await rename(tempPath, filePath);
+      await chmod(filePath, 0o600).catch(() => undefined);
+    } catch (error) {
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async withLocks<T>(filePaths: string[], operation: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(filePaths.map((filePath) => path.resolve(filePath)))].sort();
+    const acquire = async (index: number): Promise<T> => {
+      if (index >= ordered.length) return operation();
+      return this.withLock(ordered[index]!, () => acquire(index + 1));
+    };
+    return acquire(0);
+  }
+
+  private async withLock<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+    await this.ensureParent(filePath);
+    const lockPath = `${filePath}.lock`;
+    const deadline = Date.now() + this.lockTimeoutMs;
+    let lockHandle: Awaited<ReturnType<typeof open>> | undefined;
+
+    while (!lockHandle) {
+      try {
+        const candidate = await open(lockPath, "wx", 0o600);
+        try {
+          await candidate.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8");
+          lockHandle = candidate;
+        } catch (error) {
+          await candidate.close().catch(() => undefined);
+          await unlink(lockPath).catch(() => undefined);
+          throw error;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        try {
+          const info = await stat(lockPath);
+          if (Date.now() - info.mtimeMs > this.staleLockMs) {
+            await unlink(lockPath).catch(() => undefined);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for memory lock: ${path.basename(filePath)}`);
+        await sleep(35);
+      }
+    }
+
+    try {
+      return await operation();
+    } finally {
+      await lockHandle.close().catch(() => undefined);
+      await unlink(lockPath).catch(() => undefined);
+    }
+  }
+
+  private async appendHistory(record: { action: string; id: string; title: string; reason: string; content: string }): Promise<void> {
+    const filePath = path.join(this.rootDir, "archive", "history.md");
+    await this.withLock(filePath, async () => {
+      let previous = "# Memory history\n";
+      try {
+        previous = await readFile(filePath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      const block = [
+        `\n## ${new Date().toISOString()} — ${record.action} ${record.id}`,
+        `- Title: ${record.title}`,
+        `- Reason: ${record.reason}`,
+        "",
+        record.content,
+        "",
+      ].join("\n");
+      await this.atomicWrite(filePath, `${previous.trimEnd()}\n${block}`);
+    });
+  }
+
+  private manualAsEntry(content: string, target: FileTarget): MemoryEntry {
+    const now = new Date(0).toISOString();
+    return {
+      id: "manual-notes",
+      title: `Manual notes (${path.basename(target.filePath)})`,
+      content,
+      type: "fact",
+      tags: [target.scope, "manual"],
+      importance: 4,
+      confidence: "explicit",
+      source: "user_direct",
+      pinned: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+}
+
+async function listDirectories(directory: string): Promise<string[]> {
+  try {
+    return (await readdir(directory, { withFileTypes: true })).filter((item) => item.isDirectory()).map((item) => item.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export function resolveMemoryRoot(configuredRoot?: string): string {
+  const value = configuredRoot?.trim() || process.env.OPM_MEMORY_DIR?.trim();
+  if (!value) return MemoryStore.defaultRoot();
+  if (value === "~") return homedir();
+  if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+  return path.resolve(value);
+}
+
+function normalizeForDuplicate(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, " ").replace(/[.!?`*_#]/g, "").trim();
+}
+
+function firstLine(value: string): string {
+  return value.split("\n", 1)[0]?.replace(/^#+\s*/, "") ?? "Untitled memory";
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.map((value) => cleanMarkdown(value).toLowerCase()).filter(Boolean))];
+}
+
+function clampInteger(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function isValidMetadata(value: unknown): value is ParsedMetadata {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<ParsedMetadata>;
+  return typeof item.id === "string" && /^mem_[a-f0-9]{12}$/i.test(item.id) &&
+    typeof item.title === "string" && item.title.length <= 120 &&
+    typeof item.type === "string" && ["preference", "rule", "correction", "lesson", "failure", "workflow", "fact", "decision"].includes(item.type) &&
+    Array.isArray(item.tags) && item.tags.every((tag) => typeof tag === "string") &&
+    typeof item.importance === "number" && Number.isInteger(item.importance) && item.importance >= 1 && item.importance <= 5 &&
+    ["explicit", "verified", "inferred"].includes(String(item.confidence)) &&
+    ["user_direct", "user_correction", "agent_verified", "project_observation"].includes(String(item.source)) &&
+    typeof item.pinned === "boolean" && typeof item.createdAt === "string" && typeof item.updatedAt === "string";
+}
+
+function isSafeEntry(entry: MemoryEntry): boolean {
+  return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
+}
+
+function formatEntry(entry: MemoryEntry): string {
+  const meta = [
+    `[${entry.id}] ${entry.title}`,
+    `type=${entry.type}`,
+    `importance=${entry.importance}/5`,
+    `confidence=${entry.confidence}`,
+    entry.pinned ? "pinned" : "",
+    entry.tags.length ? `tags=${entry.tags.join(",")}` : "",
+  ].filter(Boolean).join(" · ");
+  return `${meta}\n${entry.content}`;
+}
+
+function takeBudget(items: string[], budget: number): string {
+  let remaining = Math.max(0, budget);
+  const selected: string[] = [];
+  for (const item of items) {
+    if (remaining <= 0) break;
+    if (item.length <= remaining) {
+      selected.push(item);
+      remaining -= item.length + 2;
+      continue;
+    }
+    if (remaining >= 180) {
+      selected.push(`${item.slice(0, remaining - 24).trimEnd()} … [truncated]`);
+    }
+    break;
+  }
+  return selected.join("\n\n");
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}

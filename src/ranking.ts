@@ -11,10 +11,16 @@ export function tokenize(value: string): string[] {
   return value
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[^\p{L}\p{N}._-]+/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .split(/\s+/)
-    .map((token) => token.trim().replace(/^[._-]+|[._-]+$/g, ""))
+    .map(stem)
     .filter((token) => token.length > 1 && !STOP_WORDS.has(token));
+}
+
+function stem(token: string): string {
+  if (token.length > 4 && token.endsWith("ies")) return `${token.slice(0, -3)}y`;
+  if (token.length > 3 && token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
+  return token;
 }
 
 export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now()): number {

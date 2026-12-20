@@ -82,6 +82,8 @@ export interface MemorySnapshot {
   agentFacts: string;
   projectFacts: string;
   projectSharedFacts: string;
+  /** Entries that did not fit the snapshot budget. */
+  omitted: number;
 }
 
 export interface MemoryOverview {

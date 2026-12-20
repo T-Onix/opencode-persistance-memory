@@ -2,17 +2,17 @@
 
 Persistent memory for OpenCode V2 agents. Memories are plain Markdown files on your machine, scoped per agent and per project, so agents don't read each other's private notes.
 
-No database, no embeddings, no network calls, no second model request. The plugin adds one memory tool and a small context snapshot loaded at session start.
+No database, no embeddings, no network calls, no second model request. The plugin adds one memory tool and a small context snapshot refreshed on every request.
 
 ## Install
 
-Requires OpenCode V2 and Node.js 22.6+.
+Requires OpenCode V2 and Node.js 22.6+
 
 ```bash
 opencode plugin add github:T-Onix/opencode-persistance-memory
 ```
 
-Restart OpenCode. The `persistance_memory_memory` tool should be available, and the home footer + sidebar should show memory status. You can verify with `opencode plugin list`.
+Restart OpenCode. The `persistance_memory_memory` tool should be available, and the Memory status shows in the home screen footer (next to MCP) and the sidebar. You can verify with `opencode plugin list`.
 
 Add options with the object form in `~/.config/opencode/opencode.json`:
 
@@ -63,11 +63,11 @@ Writing to `shared` or `project_shared` requires `source: "user_direct"` or `"us
 `persistance_memory_memory` supports these actions:
 
 - `add` — save a memory (defaults to `agent` scope)
-- `search` — keyword search, ranked by match, importance, confidence, and recency
+- `search` — keyword search (plurals and hyphenated tags normalized), ranked by match, importance, confidence, and recency; falls back to the most important visible entries when nothing matches
 - `read` — fetch one entry by ID
 - `list` — list visible entries
-- `update` — edit an entry; changing `type` moves it to the right file
-- `forget` — delete an entry
+- `update` — edit an entry; changing `type` moves it to the right file; previous content is archived
+- `forget` — delete an entry (a copy is archived to `archive/history.md`)
 - `pin` — pin or unpin an entry
 - `status` — show the memory root, project, and per-scope counts
 
@@ -91,7 +91,11 @@ Example:
 
 The plugin injects a short policy block telling the agent when to save memories and how to choose a scope. When `autoLearn` is on, that includes saving explicit "remember this" requests, corrections, stable preferences, verified fixes, and failures worth avoiding.
 
-At session start the plugin injects a bounded snapshot of relevant memories. The snapshot is frozen for that session, so a memory added mid-session appears in the next session, not the current one. The model decides when to call the tool; the plugin does not run a background extraction model.
+A bounded snapshot of relevant memories is injected into context on every request. The model decides when to call the tool; the plugin does not run a background extraction model.
+
+The snapshot is a compact index (ID, title, metadata, excerpt) rebuilt on every request up to `contextBudget`, so memories added mid-session are visible right away. The model is instructed to call `search`/`read` for full text before answering recall questions.
+
+If a new chat seems to "forget" something, check the scope: `agent` memory is only visible to the same agent, and `project` memory only in the same OpenCode project (re-moving a repo can change its project ID). Save with `shared` or `project_shared` to make a memory visible across agents.
 
 ## Storage
 
@@ -127,7 +131,7 @@ Secret detection is pattern-based and not a full DLP system. Don't store secrets
 ## Limitations
 
 - Automatic saving depends on the active model following the injected instructions and calling the tool.
-- Session snapshots are frozen; edits become visible to context injection on the next session.
+- Session snapshots are rebuilt per request (compact excerpts); full text always comes from `read`.
 - Targets OpenCode V2 only.
 - Shared memory is protected by tool-level rules, not by filesystem permissions between agents.
 

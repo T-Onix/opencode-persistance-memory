@@ -110,6 +110,8 @@ test("update, pin and forget operate on the selected agent's memory only", async
     assert.equal((await f.store.list(hunter)).length, 0);
     const history = await readFile(path.join(f.root, "archive", "history.md"), "utf8");
     assert.match(history, /Use curl -I for header checks/);
+    assert.match(history, /Use curl -svI for detailed header checks/);
+    assert.match(history, /action: "forget"|forget mem_|Forgotten memory/);
   } finally {
     await f.cleanup();
   }
@@ -226,6 +228,39 @@ test("same OpenCode project ID shares project memory across worktrees", async ()
     assert.equal((await f.store.search(secondCheckout, { query: "API client src core" })).length, 1);
     assert.equal((await f.store.search(unrelatedProject, { query: "API client src core" })).length, 0);
     assert.equal((await f.store.search({ ...secondCheckout, agentId: "hunter" }, { query: "API client src core" })).length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("snapshot is a compact index ordered by priority and respects the budget", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    await f.store.add(context, { scope: "agent", type: "fact", content: "A".repeat(4000), title: "Long low note", importance: 1 });
+    await f.store.add(context, { scope: "agent", type: "rule", content: "Always verify findings twice.", title: "Verify rule", importance: 5, pinned: true });
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Project uses PostgreSQL.", title: "Database" });
+    const full = await f.store.snapshot(context, 2000);
+    assert.equal(full.omitted, 0);
+    assert.match(full.agentRules, /mem_/);
+    assert.match(full.agentRules, /Verify rule/);
+    assert.ok(full.agentRules.split("\n")[0]!.startsWith("- [mem_"), "pinned memory comes first");
+    assert.ok(full.agentRules.length < 400, "entries are excerpted, not dumped in full");
+    assert.match(full.agentFacts, /Database/);
+    const tiny = await f.store.snapshot(context, 160);
+    assert.ok(tiny.omitted > full.omitted);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("search matches plurals and hyphenated tags", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    await f.store.add(context, { scope: "agent", type: "preference", content: "Always use Caido MCP for preferences.", tags: ["web-hunting"] });
+    assert.equal((await f.store.search(context, { query: "preference" })).length, 1);
+    assert.equal((await f.store.search(context, { query: "hunting" })).length, 1);
   } finally {
     await f.cleanup();
   }

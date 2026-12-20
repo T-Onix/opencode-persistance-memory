@@ -264,10 +264,11 @@ export class MemoryStore {
           sourceDocument.entries[sourceIndex] = next;
           await this.writeDocument(source.filePath, sourceDocument);
         } else {
+          // Write the destination first so a failed write never loses the entry.
           sourceDocument.entries.splice(sourceIndex, 1);
           destinationDocument.entries.push(next);
-          await this.writeDocument(source.filePath, sourceDocument);
           await this.writeDocument(destination.filePath, destinationDocument);
+          await this.writeDocument(source.filePath, sourceDocument);
         }
 
         return {
@@ -296,15 +297,24 @@ export class MemoryStore {
     const targets = this.targetsForSearch(context, scope ?? "current");
     const removed: string[] = [];
     for (const target of targets) {
-      const wasRemoved = await this.withLock(target.filePath, async () => {
+      const forgotten = await this.withLock(target.filePath, async () => {
         const document = await this.readDocument(target.filePath, this.headingFor(target, context));
-        const before = document.entries.length;
-        document.entries = document.entries.filter((entry) => entry.id !== id);
-        if (document.entries.length === before) return false;
+        const entry = document.entries.find((candidate) => candidate.id === id);
+        if (!entry) return undefined;
+        document.entries = document.entries.filter((candidate) => candidate.id !== id);
         await this.writeDocument(target.filePath, document);
-        return true;
+        return entry;
       });
-      if (wasRemoved) removed.push(id);
+      if (forgotten) {
+        removed.push(id);
+        await this.appendHistory({
+          action: "forget",
+          id: forgotten.id,
+          title: forgotten.title,
+          reason: "Forgotten memory",
+          content: forgotten.content,
+        });
+      }
     }
     return { removed: removed.length, ids: removed };
   }
@@ -313,56 +323,58 @@ export class MemoryStore {
     return this.update(context, { id, scope, pinned, reason: pinned ? "Pinned memory" : "Unpinned memory" });
   }
 
-  async snapshot(context: MemoryContext, budgets: { shared: number; agent: number; project: number }): Promise<MemorySnapshot> {
+  async snapshot(context: MemoryContext, budget: number): Promise<MemorySnapshot> {
     const targets = this.targetsForSearch(context, "current");
-    const groups = {
-      sharedUser: [] as string[],
-      sharedRules: [] as string[],
-      sharedFacts: [] as string[],
-      agentUser: [] as string[],
-      agentRules: [] as string[],
-      agentFacts: [] as string[],
-      projectFacts: [] as string[],
-      projectSharedFacts: [] as string[],
+    const groups: Record<keyof Omit<MemorySnapshot, "omitted">, string[]> = {
+      sharedUser: [],
+      sharedRules: [],
+      sharedFacts: [],
+      agentUser: [],
+      agentRules: [],
+      agentFacts: [],
+      projectFacts: [],
+      projectSharedFacts: [],
     };
+    const items: Array<{ entry: MemoryEntry; group: keyof typeof groups }> = [];
 
     for (const target of targets) {
       const doc = await this.readDocument(target.filePath, this.headingFor(target, context));
-      const ranked = [
-        ...doc.entries.filter(isSafeEntry).map((entry) => ({ entry, text: formatEntry(entry) })),
-        ...(doc.manual.trim() && checkForSecrets(doc.manual).safe ? [{ entry: this.manualAsEntry(doc.manual, target), text: doc.manual.trim() }] : []),
-      ].sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.entry.importance - a.entry.importance || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt));
-      const isProject = target.scope === "project" || target.scope === "project_shared";
-      const category = target.kind === "user" ? "User profile" : target.kind === "standing" ? "Standing instructions" : "Knowledge";
-      const fileBudget = isProject
-        ? (target.scope === "project_shared" ? Math.floor(budgets.project * 0.35) : budgets.project)
-        : target.scope === "shared"
-          ? Math.floor(budgets.shared * (target.kind === "user" ? 0.25 : target.kind === "standing" ? 0.35 : 0.40))
-          : Math.floor(budgets.agent * (target.kind === "user" ? 0.20 : target.kind === "standing" ? 0.30 : 0.50));
-      const content = takeBudget(ranked.map((item) => item.text), fileBudget);
-      if (!content) continue;
-      const block = `### ${category}\n${content}`;
-      if (target.scope === "shared") {
-        if (target.kind === "user") groups.sharedUser.push(block);
-        else if (target.kind === "standing") groups.sharedRules.push(block);
-        else groups.sharedFacts.push(block);
-      } else if (target.scope === "agent") {
-        if (target.kind === "user") groups.agentUser.push(block);
-        else if (target.kind === "standing") groups.agentRules.push(block);
-        else groups.agentFacts.push(block);
-      } else if (target.scope === "project") groups.projectFacts.push(block);
-      else groups.projectSharedFacts.push(block);
+      const group = snapshotGroup(target);
+      for (const entry of doc.entries) {
+        if (isSafeEntry(entry)) items.push({ entry, group });
+      }
+      if (doc.manual.trim() && checkForSecrets(doc.manual).safe) {
+        items.push({ entry: this.manualAsEntry(doc.manual, target), group });
+      }
+    }
+
+    items.sort((a, b) =>
+      Number(b.entry.pinned) - Number(a.entry.pinned) ||
+      b.entry.importance - a.entry.importance ||
+      Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt));
+
+    let remaining = Math.max(0, budget);
+    let omitted = 0;
+    for (const item of items) {
+      const line = formatIndexEntry(item.entry);
+      if (line.length + 2 > remaining) {
+        omitted += 1;
+        continue;
+      }
+      remaining -= line.length + 2;
+      groups[item.group].push(line);
     }
 
     return {
-      sharedUser: groups.sharedUser.join("\n\n"),
-      sharedRules: groups.sharedRules.join("\n\n"),
-      sharedFacts: groups.sharedFacts.join("\n\n"),
-      agentUser: groups.agentUser.join("\n\n"),
-      agentRules: groups.agentRules.join("\n\n"),
-      agentFacts: groups.agentFacts.join("\n\n"),
-      projectFacts: groups.projectFacts.join("\n\n"),
-      projectSharedFacts: groups.projectSharedFacts.join("\n\n"),
+      sharedUser: groups.sharedUser.join("\n"),
+      sharedRules: groups.sharedRules.join("\n"),
+      sharedFacts: groups.sharedFacts.join("\n"),
+      agentUser: groups.agentUser.join("\n"),
+      agentRules: groups.agentRules.join("\n"),
+      agentFacts: groups.agentFacts.join("\n"),
+      projectFacts: groups.projectFacts.join("\n"),
+      projectSharedFacts: groups.projectSharedFacts.join("\n"),
+      omitted,
     };
   }
 
@@ -717,34 +729,22 @@ function isSafeEntry(entry: MemoryEntry): boolean {
   return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
 }
 
-function formatEntry(entry: MemoryEntry): string {
-  const meta = [
-    `[${entry.id}] ${entry.title}`,
-    `type=${entry.type}`,
-    `importance=${entry.importance}/5`,
-    `confidence=${entry.confidence}`,
-    entry.pinned ? "pinned" : "",
-    entry.tags.length ? `tags=${entry.tags.join(",")}` : "",
-  ].filter(Boolean).join(" · ");
-  return `${meta}\n${entry.content}`;
+function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted"> {
+  if (target.scope === "shared") return target.kind === "user" ? "sharedUser" : target.kind === "standing" ? "sharedRules" : "sharedFacts";
+  if (target.scope === "agent") return target.kind === "user" ? "agentUser" : target.kind === "standing" ? "agentRules" : "agentFacts";
+  return target.scope === "project" ? "projectFacts" : "projectSharedFacts";
 }
 
-function takeBudget(items: string[], budget: number): string {
-  let remaining = Math.max(0, budget);
-  const selected: string[] = [];
-  for (const item of items) {
-    if (remaining <= 0) break;
-    if (item.length <= remaining) {
-      selected.push(item);
-      remaining -= item.length + 2;
-      continue;
-    }
-    if (remaining >= 180) {
-      selected.push(`${item.slice(0, remaining - 24).trimEnd()} … [truncated]`);
-    }
-    break;
-  }
-  return selected.join("\n\n");
+function formatIndexEntry(entry: MemoryEntry): string {
+  const meta = [
+    `[${entry.id}] ${entry.title}`,
+    `(${entry.type} · ${entry.importance}/5${entry.pinned ? " · pinned" : ""})`,
+    entry.tags.length ? `#${entry.tags.join(",")}` : "",
+  ].filter(Boolean).join(" ");
+  const excerpt = entry.content.replace(/\s+/g, " ").trim();
+  const max = entry.pinned || entry.importance >= 5 ? 220 : 140;
+  const body = excerpt.length > max ? `${excerpt.slice(0, max - 1).trimEnd()}…` : excerpt;
+  return `- ${meta}: ${body}`;
 }
 
 function sleep(milliseconds: number): Promise<void> {

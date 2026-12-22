@@ -1,4 +1,6 @@
-# opencode-persistance-memory
+<p align="center">
+  <img src="assets/banner.png" alt="OpenCode Persistent Memory" width="100%">
+</p>
 
 Persistent memory for OpenCode V2 agents. Memories are plain Markdown files on your machine, scoped per agent and per project, so agents don't read each other's private notes.
 
@@ -91,7 +93,13 @@ Example:
 
 The plugin injects a short policy block telling the agent when to save memories and how to choose a scope. When `autoLearn` is on, that includes saving explicit "remember this" requests, corrections, stable preferences, verified fixes, and failures worth avoiding.
 
-A bounded snapshot of relevant memories is injected into context on every request. The model decides when to call the tool; the plugin does not run a background extraction model.
+Standing rules (`rule`, `correction`, `failure`) are always injected first in a dedicated **MANDATORY STANDING RULES** section with their full text, before ordinary facts compete for the context budget. They are also re-injected at the start of every turn as a short user-message reminder so the model cannot drift from them mid-session.
+
+Explicit user directives such as "never do this again", "don't ever…", "always…", "from now on…", or "remember this" are also captured automatically from the user's prompt and saved as pinned, importance-5 rules in the active agent's scope — even if the model forgets to call the memory tool.
+
+When `autoLearn` is on, durable user-stated knowledge is auto-saved too: preferences ("I prefer…"), decisions ("we decided…", "going forward use…") and stable project facts ("FYI this project uses…") are saved as `preference`, `decision` or `fact` entries. Project-specific statements go to the active project's private memory when project memory is enabled. Auto-saved entries are announced to the model at the start of the turn so it tells the user it saved them for future chats and sessions. The model is also instructed to save learnings it discovers while working and confirm each save to the user.
+
+A bounded snapshot of relevant memories is injected into context on every request. The model decides when to call the tool for other facts; the plugin does not run a background extraction model.
 
 The snapshot is a compact index (ID, title, metadata, excerpt) rebuilt on every request up to `contextBudget`, so memories added mid-session are visible right away. The model is instructed to call `search`/`read` for full text before answering recall questions.
 
@@ -130,7 +138,8 @@ Secret detection is pattern-based and not a full DLP system. Don't store secrets
 
 ## Limitations
 
-- Automatic saving depends on the active model following the injected instructions and calling the tool.
+- Automatic saving of facts discovered by the agent depends on the active model following the injected instructions and calling the tool. Explicit "never/always/remember this" directives and user-stated preferences/decisions/facts are captured automatically, but keyword detection can miss unusual phrasing.
+- Automatic capture saves to the active agent's private scope (or project scope for project-specific statements). Ask the agent explicitly to share or move a rule to `shared` if other agents need it.
 - Session snapshots are rebuilt per request (compact excerpts); full text always comes from `read`.
 - Targets OpenCode V2 only.
 - Shared memory is protected by tool-level rules, not by filesystem permissions between agents.

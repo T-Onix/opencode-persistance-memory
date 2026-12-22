@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { cleanMarkdown, checkForSecrets, safeSlug } from "./security.js";
 import { scoreMemory, similarity } from "./ranking.js";
+import { isRuleType } from "./rules.js";
 import type {
   AddMemoryInput,
   LocatedEntry,
@@ -325,7 +326,7 @@ export class MemoryStore {
 
   async snapshot(context: MemoryContext, budget: number): Promise<MemorySnapshot> {
     const targets = this.targetsForSearch(context, "current");
-    const groups: Record<keyof Omit<MemorySnapshot, "omitted">, string[]> = {
+    const groups: Record<keyof Omit<MemorySnapshot, "omitted" | "rules">, string[]> = {
       sharedUser: [],
       sharedRules: [],
       sharedFacts: [],
@@ -335,37 +336,55 @@ export class MemoryStore {
       projectFacts: [],
       projectSharedFacts: [],
     };
-    const items: Array<{ entry: MemoryEntry; group: keyof typeof groups }> = [];
+    const items: Array<{ entry: MemoryEntry; group: keyof typeof groups; scope: MemoryScope; rule: boolean }> = [];
 
     for (const target of targets) {
       const doc = await this.readDocument(target.filePath, this.headingFor(target, context));
       const group = snapshotGroup(target);
       for (const entry of doc.entries) {
-        if (isSafeEntry(entry)) items.push({ entry, group });
+        if (isSafeEntry(entry)) items.push({ entry, group, scope: target.scope, rule: isRuleType(entry.type) });
       }
       if (doc.manual.trim() && checkForSecrets(doc.manual).safe) {
-        items.push({ entry: this.manualAsEntry(doc.manual, target), group });
+        items.push({ entry: this.manualAsEntry(doc.manual, target), group, scope: target.scope, rule: false });
       }
     }
 
+    // Rules always come first: they must never be crowded out by ordinary facts.
+    const priority = (item: (typeof items)[number]) => item.rule ? 0 : item.entry.pinned ? 1 : item.entry.type === "preference" ? 2 : 3;
     items.sort((a, b) =>
+      priority(a) - priority(b) ||
       Number(b.entry.pinned) - Number(a.entry.pinned) ||
       b.entry.importance - a.entry.importance ||
       Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt));
 
     let remaining = Math.max(0, budget);
     let omitted = 0;
+    const rules: string[] = [];
     for (const item of items) {
-      const line = formatIndexEntry(item.entry);
-      if (line.length + 2 > remaining) {
+      let line: string | undefined;
+      if (item.rule) {
+        const full = formatRuleEntry(item.entry, item.scope);
+        const short = formatIndexEntry(item.entry);
+        line = full.length + 2 <= remaining ? full : short.length + 2 <= remaining ? short : undefined;
+      } else {
+        const short = formatIndexEntry(item.entry);
+        line = short.length + 2 <= remaining ? short : undefined;
+      }
+      if (!line) {
         omitted += 1;
         continue;
       }
       remaining -= line.length + 2;
-      groups[item.group].push(line);
+      if (item.rule) {
+        rules.push(line);
+        if (item.group === "sharedRules" || item.group === "agentRules") groups[item.group].push(line);
+      } else {
+        groups[item.group].push(line);
+      }
     }
 
     return {
+      rules: rules.join("\n"),
       sharedUser: groups.sharedUser.join("\n"),
       sharedRules: groups.sharedRules.join("\n"),
       sharedFacts: groups.sharedFacts.join("\n"),
@@ -729,10 +748,21 @@ function isSafeEntry(entry: MemoryEntry): boolean {
   return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
 }
 
-function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted"> {
+function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted" | "rules"> {
   if (target.scope === "shared") return target.kind === "user" ? "sharedUser" : target.kind === "standing" ? "sharedRules" : "sharedFacts";
   if (target.scope === "agent") return target.kind === "user" ? "agentUser" : target.kind === "standing" ? "agentRules" : "agentFacts";
   return target.scope === "project" ? "projectFacts" : "projectSharedFacts";
+}
+
+function formatRuleEntry(entry: MemoryEntry, scope: MemoryScope): string {
+  const meta = [
+    `[${entry.id}]`,
+    `(${scope} · ${entry.type} · ${entry.importance}/5${entry.pinned ? " · pinned" : ""})`,
+    entry.title,
+  ].join(" ");
+  const full = entry.content.replace(/\s+/g, " ").trim();
+  const body = full.length > 500 ? `${full.slice(0, 499).trimEnd()}…` : full;
+  return `- ${meta}: ${body}`;
 }
 
 function formatIndexEntry(entry: MemoryEntry): string {

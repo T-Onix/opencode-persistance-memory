@@ -242,6 +242,7 @@ test("snapshot is a compact index ordered by priority and respects the budget", 
     await f.store.add(context, { scope: "agent", type: "fact", content: "Project uses PostgreSQL.", title: "Database" });
     const full = await f.store.snapshot(context, 2000);
     assert.equal(full.omitted, 0);
+    assert.match(full.rules, /Verify rule/);
     assert.match(full.agentRules, /mem_/);
     assert.match(full.agentRules, /Verify rule/);
     assert.ok(full.agentRules.split("\n")[0]!.startsWith("- [mem_"), "pinned memory comes first");

@@ -74,6 +74,8 @@ export interface LocatedEntry {
 }
 
 export interface MemorySnapshot {
+  /** All standing rules, corrections and failures, highest priority first, full text. */
+  rules: string;
   sharedUser: string;
   sharedRules: string;
   sharedFacts: string;

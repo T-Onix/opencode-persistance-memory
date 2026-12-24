@@ -70,7 +70,7 @@ Writing to `shared` or `project_shared` requires `source: "user_direct"` or `"us
 - `list` — list visible entries; supports `type` and `tags` filters
 - `update` — edit an entry; changing `type` moves it to the right file; previous content is archived; changing a rule or shared entry re-queues it for review
 - `forget` — delete an entry (a copy is archived to `archive/history.md`; secret-like fields are redacted)
-- `pin` — pin or unpin an entry
+- `pin` — pin or unpin an entry; changing a rule or shared entry re-queues it for review
 - `status` — show the memory root, project, per-scope counts, and pending review count
 
 ## Review queue

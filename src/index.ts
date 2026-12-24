@@ -188,7 +188,9 @@ export default Plugin.define({
 
         const learnings = extractLearnings(text);
         const explicit = explicitRememberText(text);
-        const capturedRule = explicit !== undefined && learnings.length > 0 ? undefined : captureRuleFromPrompt(text);
+        const capturedRule = explicit !== undefined && learnings.length > 0 && !looksLikeStandingRule(explicit)
+          ? undefined
+          : captureRuleFromPrompt(text);
         if (capturedRule) {
           const projectScoped = projectMemoryEnabled && !!memoryContext.projectRoot && isProjectScopedLearning(capturedRule.content);
           const result = await store.add(memoryContext, {
@@ -396,7 +398,7 @@ export default Plugin.define({
                 return { content: "Updating shared memory requires a direct user request. Retry with source=user_direct or user_correction only when the user actually asked to change shared knowledge." };
               }
               const updatedType = input.type ?? existing.entry.type;
-              const requiresReview = isRuleType(updatedType) || isSharedScope(existing.scope);
+              const requiresReview = isRuleType(existing.entry.type) || isRuleType(updatedType) || isSharedScope(existing.scope);
               const updated = await store.update(memoryContext, {
                 id: input.id,
                 ...(requestedScope ? { scope: requestedScope as MemoryScope | "current" } : {}),
@@ -435,7 +437,17 @@ export default Plugin.define({
               if (isSharedScope(existing.scope) && !isDirectUserSource(input.source)) {
                 return { content: "Changing shared-memory priority requires a direct user request. Retry with source=user_direct or user_correction only when the user actually asked for this change." };
               }
-              const result = await store.pin(memoryContext, input.id, input.pinned, requestedScope as SearchOptions["scope"]);
+              const requiresReview = isRuleType(existing.entry.type) || isSharedScope(existing.scope);
+              const result = await store.update(memoryContext, {
+                id: input.id,
+                ...(requestedScope ? { scope: requestedScope as MemoryScope | "current" } : {}),
+                pinned: input.pinned,
+                reason: input.pinned ? "Pinned memory" : "Unpinned memory",
+                ...(requiresReview ? { status: "pending" as const } : {}),
+              });
+              if (result.entry.status === "pending") {
+                return { content: `${result.entry.id} ${input.pinned ? "pinned" : "unpinned"}; it is queued for required user review and hidden until approved in the TUI Memory panel.` };
+              }
               return { content: `${result.entry.id} ${input.pinned ? "pinned" : "unpinned"}.` };
             }
 

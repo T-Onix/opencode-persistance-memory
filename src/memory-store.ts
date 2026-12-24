@@ -131,11 +131,13 @@ export class MemoryStore {
       const document = await this.readDocument(target.filePath, this.headingFor(target, context));
       const normalized = normalizeForDuplicate(content);
       const duplicate = document.entries.find((entry) =>
-        entry.type === input.type && normalizeForDuplicate(entry.content) === normalized,
+        entry.status !== "rejected" && entry.type === input.type && normalizeForDuplicate(entry.content) === normalized,
       );
       if (duplicate) return { entry: duplicate, created: false, duplicateOf: duplicate.id, scope: input.scope };
 
-      const nearDuplicate = document.entries.find((entry) => entry.type === input.type && similarity(entry.content, content) >= 0.94);
+      const nearDuplicate = document.entries.find((entry) =>
+        entry.status !== "rejected" && entry.type === input.type && similarity(entry.content, content) >= 0.94,
+      );
       if (nearDuplicate) {
         return { entry: nearDuplicate, created: false, duplicateOf: nearDuplicate.id, scope: input.scope };
       }
@@ -268,13 +270,13 @@ export class MemoryStore {
         const destinationDocument = source.filePath === destination.filePath
           ? sourceDocument
           : await this.readDocument(destination.filePath, this.headingFor(destination, context));
-        const activeEntries = destinationDocument.entries.filter((entry) => entry.id !== previous.id && entry.status === "active");
-        const duplicate = activeEntries.find((entry) =>
+        const comparableEntries = destinationDocument.entries.filter((entry) => entry.id !== previous.id && entry.status !== "rejected");
+        const duplicate = comparableEntries.find((entry) =>
           entry.type === next.type && normalizeForDuplicate(entry.content) === normalizeForDuplicate(next.content),
         );
         if (duplicate) throw new Error(`Update would duplicate ${duplicate.id}; update that memory instead.`);
 
-        const nearDuplicate = activeEntries.find((entry) =>
+        const nearDuplicate = comparableEntries.find((entry) =>
           entry.type === next.type && similarity(entry.content, next.content) >= 0.94,
         );
         if (nearDuplicate) throw new Error(`Update is too similar to ${nearDuplicate.id}; update that memory instead.`);

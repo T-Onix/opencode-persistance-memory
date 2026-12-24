@@ -186,6 +186,26 @@ test("existing entries without a status field remain active", async () => {
   }
 });
 
+test("rejected memories do not block saving the same memory again", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await f.store.add(context, {
+      scope: "agent", type: "lesson", content: "Temporary workflow note.", status: "pending",
+    });
+    const pending = (await f.store.listPending()).find((item) => item.entry.id === saved.entry.id);
+    assert.ok(pending);
+    assert.equal(await f.store.moderate(pending.filePath, saved.entry.id, "rejected"), true);
+    const again = await f.store.add(context, {
+      scope: "agent", type: "lesson", content: "Temporary workflow note.", status: "pending",
+    });
+    assert.equal(again.created, true);
+    assert.notEqual(again.entry.id, saved.entry.id);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("update, pin and forget operate on the selected agent's memory only", async () => {
   const f = await fixture();
   try {

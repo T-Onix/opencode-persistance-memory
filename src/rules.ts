@@ -18,6 +18,13 @@ export function looksLikeStandingRule(text: string): boolean {
   return SENTENCE_START.test(trimmed);
 }
 
+export const MAX_AUTO_CAPTURE_CHARS = 400;
+
+export function explicitRememberText(text: string): string | undefined {
+  const match = text.trim().match(/^!remember(?:\s*:\s*|\s+)([\s\S]+)$/i);
+  return match?.[1]?.trim() || undefined;
+}
+
 export interface CapturedRule {
   type: MemoryType;
   title: string;
@@ -26,9 +33,15 @@ export interface CapturedRule {
 
 export function captureRuleFromPrompt(text: string): CapturedRule | undefined {
   const trimmed = text.trim();
-  if (trimmed.length < 8 || !looksLikeStandingRule(trimmed)) return undefined;
-  const content = trimmed.slice(0, 1500);
-  const correction = /\b(again|i told you|remember this|not to)\b/i.test(trimmed) || /^\s*(?:don'?t|do not|stop)\b/i.test(trimmed);
+  const explicit = explicitRememberText(trimmed);
+  const candidate = explicit ?? trimmed;
+  if (!candidate) return undefined;
+  if (!explicit) {
+    if (candidate.length > MAX_AUTO_CAPTURE_CHARS) return undefined;
+    if (candidate.length < 8 || !looksLikeStandingRule(candidate)) return undefined;
+  }
+  const content = candidate.slice(0, 1500);
+  const correction = /\b(again|i told you|remember this|not to)\b/i.test(candidate) || /^\s*(?:don'?t|do not|stop)\b/i.test(candidate);
   const title = content.split("\n", 1)[0]!.replace(/\s+/g, " ").slice(0, 120) || "User rule";
   return { type: correction ? "correction" : "rule", title, content };
 }

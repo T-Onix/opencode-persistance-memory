@@ -10,6 +10,8 @@ export const MEMORY_TYPES = [
 ] as const;
 
 export type MemoryType = (typeof MEMORY_TYPES)[number];
+export const MEMORY_STATUSES = ["active", "pending", "rejected"] as const;
+export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 export type MemoryScope = "agent" | "shared" | "project" | "project_shared";
 export type MemoryConfidence = "explicit" | "verified" | "inferred";
 export type MemorySource = "user_direct" | "user_correction" | "agent_verified" | "project_observation";
@@ -24,6 +26,8 @@ export interface MemoryEntry {
   confidence: MemoryConfidence;
   source: MemorySource;
   pinned: boolean;
+  /** Missing status in an existing file means "active". */
+  status: MemoryStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -32,6 +36,14 @@ export interface MemoryDocument {
   heading: string;
   manual: string;
   entries: MemoryEntry[];
+  /** Malformed managed blocks kept verbatim so rewrites never lose them. */
+  orphans: string[];
+}
+
+export interface EntryFilter {
+  type?: MemoryType;
+  /** All listed tags must be present. */
+  tags?: string[];
 }
 
 export interface MemoryContext {
@@ -44,6 +56,7 @@ export interface MemoryContext {
 export interface StoreConfig {
   rootDir: string;
   maxFileBytes?: number;
+  maxHistoryBytes?: number;
   lockTimeoutMs?: number;
   staleLockMs?: number;
 }
@@ -58,9 +71,10 @@ export interface AddMemoryInput {
   confidence?: MemoryConfidence;
   source?: MemorySource;
   pinned?: boolean;
+  status?: MemoryStatus;
 }
 
-export interface SearchOptions {
+export interface SearchOptions extends EntryFilter {
   scope?: "current" | MemoryScope | "all";
   query: string;
   limit?: number;
@@ -91,6 +105,7 @@ export interface MemorySnapshot {
 export interface MemoryOverview {
   rootDir: string;
   entries: number;
+  pending: number;
   bytes: number;
   scopes: Record<MemoryScope, number>;
   agents: Array<{ name: string; entries: number }>;

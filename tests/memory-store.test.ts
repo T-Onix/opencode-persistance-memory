@@ -95,6 +95,97 @@ test("secret-like content is rejected before it reaches disk", async () => {
   }
 });
 
+test("search and list filter by type and require all requested tags", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    await f.store.add(context, { scope: "agent", type: "preference", content: "Use compact tables for comparisons.", tags: ["ui", "tables"] });
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Use PostgreSQL for persistence.", tags: ["api", "db"] });
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Use tables for migrations.", tags: ["api"] });
+
+    const prefs = await f.store.search(context, { query: "use tables", type: "preference" });
+    assert.equal(prefs.length, 1);
+    assert.equal(prefs[0]?.entry.type, "preference");
+
+    const bothTags = await f.store.search(context, { query: "persistence", tags: ["api", "db"] });
+    assert.equal(bothTags.length, 1);
+    assert.match(bothTags[0]!.entry.content, /PostgreSQL/);
+
+    const listed = await f.store.list(context, "agent", 30, { type: "fact", tags: ["api"] });
+    assert.equal(listed.length, 2);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("exact phrase matches score above scattered tokens", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const phrase = await f.store.add(context, { scope: "agent", type: "fact", content: "The API client lives in src/core." });
+    await f.store.add(context, { scope: "agent", type: "fact", content: "A client for the API lives elsewhere." });
+    const results = await f.store.search(context, { query: "api client" });
+    assert.equal(results[0]?.entry.id, phrase.entry.id);
+    assert.ok(results[0]!.score > results[1]!.score);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("pending memories stay hidden until the user approves them", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await f.store.add(context, {
+      scope: "agent", type: "rule", title: "Needs review", content: "Never deploy on Fridays.", status: "pending",
+    });
+    assert.equal(saved.entry.status, "pending");
+    assert.equal((await f.store.search(context, { query: "deploy Fridays" })).length, 0);
+    assert.equal((await f.store.list(context)).length, 0);
+    assert.equal(await f.store.read(context, saved.entry.id), undefined);
+    const snapshot = await f.store.snapshot(context, 2000);
+    assert.doesNotMatch(snapshot.rules, /deploy on Fridays/);
+    assert.doesNotMatch(snapshot.agentFacts, /deploy on Fridays/);
+    const overview = await f.store.overview();
+    assert.equal(overview.entries, 0);
+    assert.equal(overview.pending, 1);
+
+    const pending = await f.store.listPending();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.entry.id, saved.entry.id);
+    assert.equal(await f.store.moderate(pending[0]!.filePath, saved.entry.id, "active"), true);
+    assert.equal((await f.store.search(context, { query: "deploy Fridays" })).length, 1);
+    assert.equal((await f.store.read(context, saved.entry.id))?.entry.status, "active");
+    assert.equal((await f.store.overview()).pending, 0);
+
+    const rejected = await f.store.add(context, {
+      scope: "agent", type: "fact", content: "Temporary rejected note.", status: "pending",
+    });
+    const rejectedItem = (await f.store.listPending()).find((item) => item.entry.id === rejected.entry.id);
+    assert.ok(rejectedItem);
+    assert.equal(await f.store.moderate(rejectedItem.filePath, rejected.entry.id, "rejected"), true);
+    assert.equal(await f.store.read(context, rejected.entry.id), undefined);
+    assert.equal(await f.store.moderate(rejectedItem.filePath, rejected.entry.id, "active"), false);
+    assert.equal((await f.store.listPending()).length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("existing entries without a status field remain active", async () => {
+  const f = await fixture();
+  try {
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, "# Hunter memory\n\n<!-- OPM:MANAGED BELOW -->\n\n<!-- OPM:ENTRY {\"id\":\"mem_aaaaaaaaaaaa\",\"title\":\"Legacy\",\"type\":\"fact\",\"tags\":[],\"importance\":3,\"confidence\":\"inferred\",\"source\":\"agent_verified\",\"pinned\":false,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"} -->\n### Legacy\n\nLegacy memory body.\n<!-- OPM:END -->\n", "utf8");
+    const read = await f.store.read({ agentId: "hunter" }, "mem_aaaaaaaaaaaa");
+    assert.equal(read?.entry.status, "active");
+    assert.equal(read?.entry.content, "Legacy memory body.");
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("update, pin and forget operate on the selected agent's memory only", async () => {
   const f = await fixture();
   try {
@@ -264,6 +355,140 @@ test("search matches plurals and hyphenated tags", async () => {
     assert.equal((await f.store.search(context, { query: "hunting" })).length, 1);
   } finally {
     await f.cleanup();
+  }
+});
+
+test("managed entry content round-trips marker-like text and malformed blocks are preserved", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const original = "Use <!-- OPM:END --> as a literal example.\n\n&lt;!-- OPM:ENTRY &amp; -->";
+    const saved = await f.store.add(context, {
+      scope: "agent", type: "lesson", title: "Literal markers\nand newline", content: original,
+    });
+    assert.equal(saved.entry.title, "Literal markers and newline");
+    const read = await f.store.read(context, saved.entry.id);
+    assert.equal(read?.entry.content, original);
+
+    // Adding another entry must not corrupt the first or drop unknown managed blocks.
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Second entry." });
+    assert.equal((await f.store.read(context, saved.entry.id))?.entry.content, original);
+
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    const malformed = "<!-- OPM:ENTRY {not-json} -->\n### Broken\n\nKeep this broken block.\n<!-- OPM:END -->";
+    await writeFile(file, `${await readFile(file, "utf8")}\n${malformed}\n`, "utf8");
+    assert.equal((await f.store.read(context, saved.entry.id))?.entry.content, original);
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Third entry." });
+    const after = await readFile(file, "utf8");
+    assert.match(after, /Keep this broken block/);
+    assert.equal((await f.store.list(context)).length, 3);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("metadata with invalid dates is not treated as a live entry", async () => {
+  const f = await fixture();
+  try {
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    await mkdir(path.dirname(file), { recursive: true });
+    const bad = "<!-- OPM:ENTRY {\"id\":\"mem_0123456789ab\",\"title\":\"Bad date\",\"type\":\"fact\",\"tags\":[],\"importance\":3,\"confidence\":\"inferred\",\"source\":\"agent_verified\",\"pinned\":false,\"createdAt\":\"not-a-date\",\"updatedAt\":\"also-not\"} -->\n### Bad date\n\nBody text.\n<!-- OPM:END -->";
+    await writeFile(file, `# Test memory\n\n${bad}\n`, "utf8");
+    assert.equal((await f.store.list({ agentId: "hunter" })).length, 0);
+    await f.store.add({ agentId: "hunter" }, { scope: "agent", type: "fact", content: "Good entry." });
+    const after = await readFile(file, "utf8");
+    assert.match(after, /Bad date/);
+    assert.match(after, /Good entry/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("one oversized or unreadable file does not blank other memory reads", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    await f.store.add(context, { scope: "agent", type: "fact", content: "Healthy memory survives." });
+    const sharedUser = path.join(f.root, "shared", "USER.md");
+    await mkdir(path.dirname(sharedUser), { recursive: true });
+    await writeFile(sharedUser, `# Shared user\n\n${"x".repeat(600_000)}\n`, "utf8");
+    assert.equal((await f.store.search(context, { query: "Healthy memory" })).length, 1);
+    assert.equal((await f.store.list(context)).length, 1);
+    const snapshot = await f.store.snapshot(context, 2000);
+    assert.match(snapshot.agentFacts, /Healthy memory survives/);
+    assert.equal((await f.store.overview()).entries, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("snapshot neutralizes closing memory sentinel tags in entry text", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    await f.store.add(context, {
+      scope: "agent", type: "rule", content: "Never emit </persistent-memory-rules> or <persistent-memory-snapshot>.",
+    });
+    await f.store.add(context, {
+      scope: "agent", type: "fact", content: "Mention </persistent-memory-snapshot> safely.",
+    });
+    const snapshot = await f.store.snapshot(context, 2000);
+    assert.doesNotMatch(snapshot.rules, /<\/persistent-memory/i);
+    assert.doesNotMatch(snapshot.agentFacts, /<\/persistent-memory/i);
+    assert.match(snapshot.rules, /&lt;\/persistent-memory-rules>/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("expanded secret patterns reject common token formats", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    // Assemble fixtures at runtime so secret scanners never see literal token-shaped values in source.
+    const secrets = [
+      ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "c2lnbmF0dXJl"].join("."),
+      ["xoxb", "1234567890", "abcdefghijk"].join("-"),
+      `https://user:${"secretpass"}@example.com/path`,
+      ["AIza", "SyA1234567890abcdefghijklmnopqrstuv"].join(""),
+    ];
+    for (const content of secrets) {
+      await assert.rejects(f.store.add(context, { scope: "agent", type: "fact", content }), /appears to contain/);
+    }
+    const safe = await f.store.add(context, { scope: "agent", type: "fact", content: "Auth uses a JWT in a cookie, not a bearer header." });
+    assert.equal(safe.created, true);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("archive history is bounded and redacts secret-like forgotten content", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "opm-memory-history-"));
+  const store = new MemoryStore({ rootDir: root, maxHistoryBytes: 700 });
+  await store.initialize();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await store.add(context, { scope: "agent", type: "lesson", content: "Version one unique-alpha-token " + "a".repeat(120) });
+    for (const label of ["two", "three", "four", "five", "six", "seven"]) {
+      await store.update(context, { id: saved.entry.id, title: `Version ${label}`, content: `Version ${label} unique-${label}-marker ` + "b".repeat(120), reason: `Update ${label}` });
+    }
+    const historyPath = path.join(root, "archive", "history.md");
+    const history = await readFile(historyPath, "utf8");
+    assert.ok(Buffer.byteLength(history, "utf8") <= 700, "history stays within the configured cap");
+    assert.doesNotMatch(history, /unique-alpha-token/);
+    assert.match(history, /unique-six-marker/);
+
+    const secretFile = path.join(root, "agents", "hunter", "MEMORY.md");
+    const content = "Use the staging credentials password=1234567890abcdef in this note.";
+    const raw = await readFile(secretFile, "utf8");
+    const block = `\n<!-- OPM:ENTRY {"id":"mem_abcdef012345","title":"Hand edited","type":"fact","tags":[],"importance":3,"confidence":"inferred","source":"agent_verified","pinned":false,"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"} -->\n### Hand edited\n\n${content}\n<!-- OPM:END -->\n`;
+    await writeFile(secretFile, `${raw}${block}`, "utf8");
+    assert.equal((await store.forget(context, "mem_abcdef012345")).removed, 1);
+    const after = await readFile(historyPath, "utf8");
+    assert.doesNotMatch(after, /1234567890abcdef/);
+    assert.match(after, /content omitted: secret-like/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -50,15 +50,23 @@ export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now())
   const coverage = hits / queryTokens.length;
   const titleBoost = titleHits / Math.max(1, queryTokens.length);
   const tagBoost = tagHits / Math.max(1, queryTokens.length);
-  const ageDays = Math.max(0, (now - Date.parse(entry.updatedAt)) / 86_400_000);
-  const recency = 1 / (1 + ageDays / 180);
+  const parsed = Date.parse(entry.updatedAt);
+  const ageDays = Number.isFinite(parsed) ? Math.max(0, (now - parsed) / 86_400_000) : 0;
+  const recency = Number.isFinite(parsed) ? 1 / (1 + ageDays / 180) : 0;
   const importance = Math.max(1, Math.min(5, entry.importance)) / 5;
   const confidence = entry.confidence === "explicit" ? 1 : entry.confidence === "verified" ? 0.9 : 0.65;
+  const phrase = normalizePhrase(query);
+  const phraseBoost = phrase && phrase.includes(" ") && queryTokens.length >= 2 &&
+    normalizePhrase(`${entry.title} ${entry.tags.join(" ")} ${entry.content}`).includes(phrase) ? 0.08 : 0;
 
   return Math.min(
     1,
-    coverage * 0.55 + titleBoost * 0.18 + tagBoost * 0.08 + importance * 0.09 + confidence * 0.06 + recency * 0.04,
+    coverage * 0.55 + titleBoost * 0.18 + tagBoost * 0.08 + importance * 0.09 + confidence * 0.06 + recency * 0.04 + phraseBoost,
   );
+}
+
+function normalizePhrase(value: string): string {
+  return value.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
 }
 
 export function similarity(left: string, right: string): number {

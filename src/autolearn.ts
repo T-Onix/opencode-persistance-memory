@@ -1,4 +1,4 @@
-import { looksLikeStandingRule } from "./rules.js";
+import { explicitRememberText, looksLikeStandingRule, MAX_AUTO_CAPTURE_CHARS } from "./rules.js";
 import type { MemoryType } from "./types.js";
 
 export interface LearnedEntry {
@@ -18,8 +18,10 @@ const FACT = /\b(?:note that|fyi|for your info(?:rmation)?|good to know|keep in 
 const PROJECT_SIGNAL = /\b(?:this (?:project|repo|repository|codebase|app|service|api)|in this repo|in this project|our (?:stack|project|app|api|backend|frontend|database|service))\b/i;
 
 export function extractLearnings(text: string): LearnedEntry[] {
-  const trimmed = text.trim();
-  if (!trimmed || looksLikeStandingRule(trimmed)) return [];
+  const explicit = explicitRememberText(text);
+  const trimmed = (explicit ?? text).trim();
+  if (!trimmed) return [];
+  if (!explicit && (trimmed.length > MAX_AUTO_CAPTURE_CHARS || looksLikeStandingRule(trimmed))) return [];
 
   const sentences = trimmed
     .replace(/```[\s\S]*?```/g, " ")

@@ -24,6 +24,16 @@ test("ordinary questions and chit-chat are not captured as rules", () => {
   assert.equal(looksLikeStandingRule(""), false);
 });
 
+test("long prompts are ignored unless explicitly prefixed with !remember", () => {
+  const long = "Never " + "repeat the same long paragraph ".repeat(30);
+  assert.equal(captureRuleFromPrompt(long), undefined);
+  const explicit = captureRuleFromPrompt(`!remember ${long}`);
+  assert.ok(explicit);
+  assert.equal(explicit.type, "rule");
+  assert.match(explicit.content, /repeat the same long paragraph/);
+  assert.equal(captureRuleFromPrompt("!remember"), undefined);
+});
+
 test("snapshot puts standing rules first with full text and keeps them out of fact groups", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "opm-rules-test-"));
   const store = new MemoryStore({ rootDir: root });

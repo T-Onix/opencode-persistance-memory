@@ -2,11 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { cleanMarkdown, checkForSecrets, safeSlug } from "./security.js";
+import { cleanMarkdown, checkForSecrets, safeSlug, singleLine } from "./security.js";
 import { scoreMemory, similarity } from "./ranking.js";
 import { isRuleType } from "./rules.js";
+import { MEMORY_STATUSES } from "./types.js";
 import type {
   AddMemoryInput,
+  EntryFilter,
   LocatedEntry,
   MemoryConfidence,
   MemoryContext,
@@ -16,16 +18,19 @@ import type {
   MemoryScope,
   MemorySnapshot,
   MemorySource,
+  MemoryStatus,
   MemoryType,
   SearchOptions,
   StoreConfig,
 } from "./types.js";
 
 const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
+const DEFAULT_MAX_HISTORY_BYTES = 256 * 1024;
 const ENTRY_OPEN = "<!-- OPM:ENTRY ";
 const ENTRY_CLOSE = "<!-- OPM:END -->";
 const USER_TYPES = new Set<MemoryType>(["preference"]);
 const RULE_TYPES = new Set<MemoryType>(["rule", "correction", "failure"]);
+const STATUS_SET = new Set<string>(MEMORY_STATUSES);
 
 interface FileTarget {
   scope: MemoryScope;
@@ -43,6 +48,7 @@ interface ParsedMetadata {
   confidence: MemoryConfidence;
   source: MemorySource;
   pinned: boolean;
+  status?: MemoryStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -69,6 +75,7 @@ export interface UpdateMemoryInput {
   confidence?: MemoryConfidence;
   source?: MemorySource;
   pinned?: boolean;
+  status?: MemoryStatus;
   reason?: string;
 }
 
@@ -80,12 +87,14 @@ export interface ForgetResult {
 export class MemoryStore {
   readonly rootDir: string;
   private readonly maxFileBytes: number;
+  private readonly maxHistoryBytes: number;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
 
   constructor(config: StoreConfig) {
     this.rootDir = path.resolve(config.rootDir);
     this.maxFileBytes = config.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    this.maxHistoryBytes = config.maxHistoryBytes ?? DEFAULT_MAX_HISTORY_BYTES;
     this.lockTimeoutMs = config.lockTimeoutMs ?? 5_000;
     this.staleLockMs = config.staleLockMs ?? 30_000;
   }
@@ -134,14 +143,15 @@ export class MemoryStore {
       const now = new Date().toISOString();
       const entry: MemoryEntry = {
         id: `mem_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
-        title: cleanMarkdown(input.title ?? firstLine(content)).slice(0, 120) || "Untitled memory",
+        title: singleLine(input.title ?? firstLine(content)).slice(0, 120) || "Untitled memory",
         content,
         type: input.type,
-        tags: uniqueStrings(input.tags ?? []).slice(0, 12),
+        tags: uniqueStrings(input.tags ?? []),
         importance: clampInteger(input.importance ?? 3, 1, 5),
         confidence: input.confidence ?? (input.source === "user_direct" || input.source === "user_correction" ? "explicit" : "inferred"),
         source: input.source ?? "agent_verified",
         pinned: input.pinned ?? false,
+        status: input.status ?? "active",
         createdAt: now,
         updatedAt: now,
       };
@@ -156,28 +166,29 @@ export class MemoryStore {
     const entries: SearchResult[] = [];
 
     for (const target of targets) {
-      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
       for (const entry of document.entries) {
-        if (!isSafeEntry(entry)) continue;
+        if (!isVisibleEntry(entry) || !matchesFilter(entry, options)) continue;
         const score = scoreMemory(entry, options.query);
         if (score > 0) entries.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
       }
       if (document.manual.trim() && checkForSecrets(document.manual).safe) {
         const manualEntry = this.manualAsEntry(document.manual, target);
+        if (!matchesFilter(manualEntry, options)) continue;
         const score = scoreMemory(manualEntry, options.query);
         if (score > 0) entries.push({ entry: manualEntry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
       }
     }
 
     return entries
-      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.score - a.score || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt))
+      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.score - a.score || timestamp(b.entry.updatedAt) - timestamp(a.entry.updatedAt))
       .slice(0, clampInteger(options.limit ?? 6, 1, 20));
   }
 
   async read(context: MemoryContext, id: string, scope: SearchOptions["scope"] = "current"): Promise<LocatedEntry | undefined> {
     for (const target of this.targetsForSearch(context, scope ?? "current")) {
-      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
-      const entry = document.entries.find((candidate) => candidate.id === id && isSafeEntry(candidate));
+      const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+      const entry = document.entries.find((candidate) => candidate.id === id && isVisibleEntry(candidate));
       if (entry) {
         return {
           entry,
@@ -198,20 +209,25 @@ export class MemoryStore {
     return undefined;
   }
 
-  async list(context: MemoryContext, scope: SearchOptions["scope"] = "current", limit = 30): Promise<LocatedEntry[]> {
+  async list(context: MemoryContext, scope: SearchOptions["scope"] = "current", limit = 30, filter?: EntryFilter): Promise<LocatedEntry[]> {
     const targets = this.targetsForSearch(context, scope ?? "current");
     const all: LocatedEntry[] = [];
     for (const target of targets) {
-      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
       for (const entry of document.entries) {
-        if (isSafeEntry(entry)) all.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+        if (isVisibleEntry(entry) && matchesFilter(entry, filter)) {
+          all.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+        }
       }
       if (document.manual.trim() && checkForSecrets(document.manual).safe) {
-        all.push({ entry: this.manualAsEntry(document.manual, target), scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+        const manualEntry = this.manualAsEntry(document.manual, target);
+        if (matchesFilter(manualEntry, filter)) {
+          all.push({ entry: manualEntry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}) });
+        }
       }
     }
     return all
-      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.entry.importance - a.entry.importance || Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt))
+      .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) || b.entry.importance - a.entry.importance || timestamp(b.entry.updatedAt) - timestamp(a.entry.updatedAt))
       .slice(0, clampInteger(limit, 1, 100));
   }
 
@@ -237,27 +253,29 @@ export class MemoryStore {
 
         const next: MemoryEntry = {
           ...previous,
-          ...(input.title !== undefined ? { title: cleanMarkdown(input.title).slice(0, 120) } : {}),
+          ...(input.title !== undefined ? { title: singleLine(input.title).slice(0, 120) || previous.title } : {}),
           ...(input.content !== undefined ? { content } : {}),
           ...(input.type !== undefined ? { type: input.type } : {}),
-          ...(input.tags !== undefined ? { tags: uniqueStrings(input.tags).slice(0, 12) } : {}),
+          ...(input.tags !== undefined ? { tags: uniqueStrings(input.tags) } : {}),
           ...(input.importance !== undefined ? { importance: clampInteger(input.importance, 1, 5) } : {}),
           ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
           ...(input.source !== undefined ? { source: input.source } : {}),
           ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
           updatedAt: new Date().toISOString(),
         };
 
         const destinationDocument = source.filePath === destination.filePath
           ? sourceDocument
           : await this.readDocument(destination.filePath, this.headingFor(destination, context));
-        const duplicate = destinationDocument.entries.find((entry) =>
-          entry.id !== previous.id && entry.type === next.type && normalizeForDuplicate(entry.content) === normalizeForDuplicate(next.content),
+        const activeEntries = destinationDocument.entries.filter((entry) => entry.id !== previous.id && entry.status === "active");
+        const duplicate = activeEntries.find((entry) =>
+          entry.type === next.type && normalizeForDuplicate(entry.content) === normalizeForDuplicate(next.content),
         );
         if (duplicate) throw new Error(`Update would duplicate ${duplicate.id}; update that memory instead.`);
 
-        const nearDuplicate = destinationDocument.entries.find((entry) =>
-          entry.id !== previous.id && entry.type === next.type && similarity(entry.content, next.content) >= 0.94,
+        const nearDuplicate = activeEntries.find((entry) =>
+          entry.type === next.type && similarity(entry.content, next.content) >= 0.94,
         );
         if (nearDuplicate) throw new Error(`Update is too similar to ${nearDuplicate.id}; update that memory instead.`);
 
@@ -265,11 +283,17 @@ export class MemoryStore {
           sourceDocument.entries[sourceIndex] = next;
           await this.writeDocument(source.filePath, sourceDocument);
         } else {
-          // Write the destination first so a failed write never loses the entry.
+          // Write the destination first so a failed write never loses the entry, and roll it back if the source write fails.
+          const destinationEntriesBefore = destinationDocument.entries.slice();
           sourceDocument.entries.splice(sourceIndex, 1);
           destinationDocument.entries.push(next);
           await this.writeDocument(destination.filePath, destinationDocument);
-          await this.writeDocument(source.filePath, sourceDocument);
+          try {
+            await this.writeDocument(source.filePath, sourceDocument);
+          } catch (error) {
+            await this.writeDocument(destination.filePath, { ...destinationDocument, entries: destinationEntriesBefore }).catch(() => undefined);
+            throw error;
+          }
         }
 
         return {
@@ -339,10 +363,10 @@ export class MemoryStore {
     const items: Array<{ entry: MemoryEntry; group: keyof typeof groups; scope: MemoryScope; rule: boolean }> = [];
 
     for (const target of targets) {
-      const doc = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const doc = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
       const group = snapshotGroup(target);
       for (const entry of doc.entries) {
-        if (isSafeEntry(entry)) items.push({ entry, group, scope: target.scope, rule: isRuleType(entry.type) });
+        if (isVisibleEntry(entry)) items.push({ entry, group, scope: target.scope, rule: isRuleType(entry.type) });
       }
       if (doc.manual.trim() && checkForSecrets(doc.manual).safe) {
         items.push({ entry: this.manualAsEntry(doc.manual, target), group, scope: target.scope, rule: false });
@@ -355,7 +379,7 @@ export class MemoryStore {
       priority(a) - priority(b) ||
       Number(b.entry.pinned) - Number(a.entry.pinned) ||
       b.entry.importance - a.entry.importance ||
-      Date.parse(b.entry.updatedAt) - Date.parse(a.entry.updatedAt));
+      timestamp(b.entry.updatedAt) - timestamp(a.entry.updatedAt));
 
     let remaining = Math.max(0, budget);
     let omitted = 0;
@@ -397,18 +421,21 @@ export class MemoryStore {
     };
   }
 
-  async status(context: MemoryContext): Promise<{ rootDir: string; agentId: string; project?: string; counts: Record<string, number> }> {
+  async status(context: MemoryContext): Promise<{ rootDir: string; agentId: string; project?: string; counts: Record<string, number>; pending: number }> {
     const targets = this.targetsForSearch(context, "current");
     const counts: Record<string, number> = { shared: 0, agent: 0, project: 0, project_shared: 0 };
+    let pending = 0;
     for (const target of targets) {
-      const document = await this.readDocument(target.filePath, this.headingFor(target, context));
-      counts[target.scope] = (counts[target.scope] ?? 0) + document.entries.filter(isSafeEntry).length + (document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0);
+      const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+      pending += document.entries.filter((entry) => entry.status === "pending").length;
+      counts[target.scope] = (counts[target.scope] ?? 0) + document.entries.filter(isVisibleEntry).length + (document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0);
     }
     return {
       rootDir: this.rootDir,
       agentId: safeSlug(context.agentId),
       ...(context.projectRoot ? { project: context.projectRoot } : {}),
       counts,
+      pending,
     };
   }
 
@@ -417,14 +444,22 @@ export class MemoryStore {
     const types = new Map<MemoryType, number>();
     const agents = new Map<string, number>();
     let bytes = 0;
+    let pending = 0;
     const files = ["USER.md", "STANDING.md", "MEMORY.md"];
 
     const countFile = async (filePath: string, scope: MemoryScope, agentName?: string) => {
-      const raw = await this.readRaw(filePath);
+      let raw = "";
+      try {
+        raw = await this.readRaw(filePath);
+      } catch (error) {
+        console.warn(`[opencode-persistance-memory] skipped unreadable memory file: ${error instanceof Error ? error.message : String(error)}`);
+        return 0;
+      }
       if (!raw) return 0;
       bytes += Buffer.byteLength(raw, "utf8");
       const document = this.parseDocument(raw, "");
-      const safeEntries = document.entries.filter(isSafeEntry);
+      const safeEntries = document.entries.filter(isVisibleEntry);
+      pending += document.entries.filter((entry) => entry.status === "pending").length;
       for (const entry of safeEntries) types.set(entry.type, (types.get(entry.type) ?? 0) + 1);
       const manual = document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0;
       const count = safeEntries.length + manual;
@@ -451,12 +486,55 @@ export class MemoryStore {
     return {
       rootDir: this.rootDir,
       entries: scopes.shared + scopes.agent + scopes.project + scopes.project_shared,
+      pending,
       bytes,
       scopes,
       agents: [...agents.entries()].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).map(([name, entries]) => ({ name, entries })),
       projects,
       types: [...types.entries()].sort((a, b) => b[1] - a[1]).map(([type, count]) => ({ type, count })),
     };
+  }
+
+  async listPending(): Promise<LocatedEntry[]> {
+    const files: Array<{ filePath: string; scope: MemoryScope }> = [];
+    const names = ["USER.md", "STANDING.md", "MEMORY.md"];
+    for (const name of names) files.push({ filePath: path.join(this.rootDir, "shared", name), scope: "shared" });
+    for (const agent of await listDirectories(path.join(this.rootDir, "agents"))) {
+      for (const name of names) files.push({ filePath: path.join(this.rootDir, "agents", agent, name), scope: "agent" });
+    }
+    for (const project of await listDirectories(path.join(this.rootDir, "projects"))) {
+      files.push({ filePath: path.join(this.rootDir, "projects", project, "shared", "MEMORY.md"), scope: "project_shared" });
+      for (const agent of await listDirectories(path.join(this.rootDir, "projects", project, "agents"))) {
+        files.push({ filePath: path.join(this.rootDir, "projects", project, "agents", agent, "MEMORY.md"), scope: "project" });
+      }
+    }
+    const pending: LocatedEntry[] = [];
+    for (const file of files) {
+      const document = await this.safeReadDocument(file.filePath, "Pending memory");
+      for (const entry of document.entries) {
+        if (entry.status === "pending") pending.push({ entry, scope: file.scope, filePath: file.filePath });
+      }
+    }
+    return pending.sort((a, b) => timestamp(b.entry.createdAt) - timestamp(a.entry.createdAt));
+  }
+
+  /** User-only moderation from the TUI. Returns false when the entry is gone or no longer pending. */
+  async moderate(filePath: string, id: string, status: "active" | "rejected"): Promise<boolean> {
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(`${this.rootDir}${path.sep}`)) throw new Error("Refusing to moderate a memory outside the memory root.");
+    return this.withLock(resolved, async () => {
+      const raw = await this.readRaw(resolved);
+      if (!raw) return false;
+      const heading = raw.match(/^# ([^\n]*)/)?.[1]?.trim() || "Memory";
+      const document = this.parseDocument(raw, heading);
+      const index = document.entries.findIndex((entry) => entry.id === id);
+      if (index < 0) return false;
+      const entry = document.entries[index]!;
+      if (entry.status !== "pending") return false;
+      document.entries[index] = { ...entry, status, updatedAt: new Date().toISOString() };
+      await this.writeDocument(resolved, document);
+      return true;
+    });
   }
 
   private targetsForSearch(context: MemoryContext, scope: SearchOptions["scope"]): FileTarget[] {
@@ -536,27 +614,50 @@ export class MemoryStore {
     return this.parseDocument(await this.readRaw(filePath), heading);
   }
 
+  private async safeReadDocument(filePath: string, heading: string): Promise<MemoryDocument> {
+    try {
+      return await this.readDocument(filePath, heading);
+    } catch (error) {
+      console.warn(`[opencode-persistance-memory] skipped unreadable memory file: ${error instanceof Error ? error.message : String(error)}`);
+      return { heading, manual: "", entries: [], orphans: [] };
+    }
+  }
+
   private parseDocument(raw: string, heading: string): MemoryDocument {
-    if (!raw) return { heading, manual: "", entries: [] };
+    if (!raw) return { heading, manual: "", entries: [], orphans: [] };
 
     const entries: MemoryEntry[] = [];
+    const orphans: string[] = [];
+    const manualParts: string[] = [];
+    let cursor = 0;
     const pattern = /<!-- OPM:ENTRY (\{[^\n]*\}) -->\n([\s\S]*?)\n<!-- OPM:END -->/g;
     for (const match of raw.matchAll(pattern)) {
+      const start = match.index ?? 0;
       try {
         const metadata = JSON.parse(match[1]!) as ParsedMetadata;
-        const content = cleanMarkdown((match[2] ?? "").replace(/^### [^\n]*\n(?:\n)?/, ""));
-        if (!isValidMetadata(metadata) || !content) continue;
-        entries.push({ ...metadata, content });
+        const body = unescapeManagedContent((match[2] ?? "").replace(/^### [^\n]*\n(?:\n)?/, ""));
+        const content = cleanMarkdown(body);
+        if (!isValidMetadata(metadata) || !content) throw new Error("invalid managed entry");
+        entries.push({
+          ...metadata,
+          title: singleLine(metadata.title).slice(0, 120) || "Untitled memory",
+          content,
+          tags: uniqueStrings(metadata.tags),
+          status: metadata.status ?? "active",
+        });
       } catch {
-        // A malformed managed block is left as human text and never executed.
+        // Keep malformed managed blocks verbatim (and out of retrieval) so rewrites never drop them.
+        orphans.push(match[0]);
       }
+      manualParts.push(raw.slice(cursor, start));
+      cursor = start + match[0].length;
     }
-    const manual = raw
-      .replace(pattern, "")
+    manualParts.push(raw.slice(cursor));
+    const manual = manualParts.join("")
       .replace(/^\s*# .*\n?/m, "")
       .replace(/<!-- OPM:MANAGED BELOW -->/g, "")
       .trim();
-    return { heading, manual, entries };
+    return { heading, manual, entries, orphans };
   }
 
   private async writeDocument(filePath: string, document: MemoryDocument): Promise<void> {
@@ -573,12 +674,14 @@ export class MemoryStore {
         confidence: entry.confidence,
         source: entry.source,
         pinned: entry.pinned,
+        ...(entry.status !== "active" ? { status: entry.status } : {}),
         createdAt: entry.createdAt,
         updatedAt: entry.updatedAt,
       };
-      const safeContent = entry.content.replace(/<!--\s*OPM:/gi, "&lt;!-- OPM:");
-      lines.push(`${ENTRY_OPEN}${JSON.stringify(metadata)} -->`, `### ${entry.title.replace(/[\r\n]/g, " ")}`, "", safeContent, ENTRY_CLOSE, "");
+      const safeContent = escapeManagedContent(entry.content);
+      lines.push(`${ENTRY_OPEN}${JSON.stringify(metadata)} -->`, `### ${entry.title.replace(/[\r\n]+/g, " ")}`, "", safeContent, ENTRY_CLOSE, "");
     }
+    for (const orphan of document.orphans ?? []) lines.push("", orphan);
     const output = `${lines.join("\n").trimEnd()}\n`;
     if (Buffer.byteLength(output, "utf8") > this.maxFileBytes) {
       throw new Error(`Memory file limit reached (${this.maxFileBytes} bytes): ${path.basename(filePath)}. Consolidate or remove old entries first.`);
@@ -602,6 +705,11 @@ export class MemoryStore {
     try {
       await rename(tempPath, filePath);
       await chmod(filePath, 0o600).catch(() => undefined);
+      const directory = await open(path.dirname(filePath), "r").catch(() => undefined);
+      if (directory) {
+        await directory.sync().catch(() => undefined);
+        await directory.close().catch(() => undefined);
+      }
     } catch (error) {
       await unlink(tempPath).catch(() => undefined);
       throw error;
@@ -639,7 +747,10 @@ export class MemoryStore {
         try {
           const info = await stat(lockPath);
           if (Date.now() - info.mtimeMs > this.staleLockMs) {
-            await unlink(lockPath).catch(() => undefined);
+            const recheck = await stat(lockPath).catch(() => undefined);
+            if (recheck && recheck.ino === info.ino && recheck.mtimeMs === info.mtimeMs) {
+              await unlink(lockPath).catch(() => undefined);
+            }
             continue;
           }
         } catch {
@@ -661,22 +772,50 @@ export class MemoryStore {
   private async appendHistory(record: { action: string; id: string; title: string; reason: string; content: string }): Promise<void> {
     const filePath = path.join(this.rootDir, "archive", "history.md");
     await this.withLock(filePath, async () => {
-      let previous = "# Memory history\n";
-      try {
-        previous = await readFile(filePath, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+      const previous = await this.readHistory(filePath);
+      const title = checkForSecrets(record.title).safe ? record.title : "[title omitted: secret-like]";
+      const reason = checkForSecrets(record.reason).safe ? record.reason : "[reason omitted: secret-like]";
+      const content = checkForSecrets(record.content).safe ? record.content : "[content omitted: secret-like]";
       const block = [
         `\n## ${new Date().toISOString()} — ${record.action} ${record.id}`,
-        `- Title: ${record.title}`,
-        `- Reason: ${record.reason}`,
+        `- Title: ${title}`,
+        `- Reason: ${reason}`,
         "",
-        record.content,
+        content,
         "",
       ].join("\n");
-      await this.atomicWrite(filePath, `${previous.trimEnd()}\n${block}`);
+      let next = `${previous.trimEnd()}\n${block}`;
+      while (Buffer.byteLength(next, "utf8") > this.maxHistoryBytes) {
+        const first = next.indexOf("\n## ");
+        if (first < 0) break;
+        const following = next.indexOf("\n## ", first + 1);
+        if (following < 0) break;
+        next = `${next.slice(0, first)}${next.slice(following)}`;
+      }
+      await this.atomicWrite(filePath, next);
     });
+  }
+
+  private async readHistory(filePath: string): Promise<string> {
+    const header = "# Memory history\n";
+    try {
+      const info = await stat(filePath);
+      if (info.size <= this.maxHistoryBytes) return await readFile(filePath, "utf8");
+      const handle = await open(filePath, "r");
+      try {
+        const size = Math.min(info.size, this.maxHistoryBytes);
+        const buffer = Buffer.allocUnsafe(size);
+        await handle.read(buffer, 0, size, info.size - size);
+        const tail = buffer.toString("utf8");
+        const firstSection = tail.indexOf("\n## ");
+        return `${header}${firstSection >= 0 ? tail.slice(firstSection) : ""}`;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return header;
+      throw error;
+    }
   }
 
   private manualAsEntry(content: string, target: FileTarget): MemoryEntry {
@@ -691,6 +830,7 @@ export class MemoryStore {
       confidence: "explicit",
       source: "user_direct",
       pinned: true,
+      status: "active",
       createdAt: now,
       updatedAt: now,
     };
@@ -718,12 +858,24 @@ function normalizeForDuplicate(value: string): string {
   return value.toLowerCase().replace(/\s+/g, " ").replace(/[.!?`*_#]/g, "").trim();
 }
 
+function escapeManagedContent(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/<!--/g, "&lt;!--");
+}
+
+function unescapeManagedContent(value: string): string {
+  return value.replace(/&lt;!--/g, "<!--").replace(/&amp;/g, "&");
+}
+
+function neutralizeMemoryTags(value: string): string {
+  return value.replace(/<\s*(\/?)\s*(persistent-memory|opencode-persistance-memory)/gi, "&lt;$1$2");
+}
+
 function firstLine(value: string): string {
   return value.split("\n", 1)[0]?.replace(/^#+\s*/, "") ?? "Untitled memory";
 }
 
 function uniqueStrings(values: string[]): string[] {
-  return [...new Set(values.map((value) => cleanMarkdown(value).toLowerCase()).filter(Boolean))];
+  return [...new Set(values.map((value) => singleLine(value).toLowerCase().slice(0, 40)).filter(Boolean))].slice(0, 12);
 }
 
 function clampInteger(value: number, min: number, max: number): number {
@@ -731,21 +883,45 @@ function clampInteger(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
+function timestamp(value: string): number {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function isValidMetadata(value: unknown): value is ParsedMetadata {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<ParsedMetadata>;
+  const statusOk = item.status === undefined || (typeof item.status === "string" && STATUS_SET.has(item.status));
   return typeof item.id === "string" && /^mem_[a-f0-9]{12}$/i.test(item.id) &&
     typeof item.title === "string" && item.title.length <= 120 &&
     typeof item.type === "string" && ["preference", "rule", "correction", "lesson", "failure", "workflow", "fact", "decision"].includes(item.type) &&
-    Array.isArray(item.tags) && item.tags.every((tag) => typeof tag === "string") &&
+    Array.isArray(item.tags) && item.tags.length <= 64 && item.tags.every((tag) => typeof tag === "string" && tag.length <= 120) &&
     typeof item.importance === "number" && Number.isInteger(item.importance) && item.importance >= 1 && item.importance <= 5 &&
     ["explicit", "verified", "inferred"].includes(String(item.confidence)) &&
     ["user_direct", "user_correction", "agent_verified", "project_observation"].includes(String(item.source)) &&
-    typeof item.pinned === "boolean" && typeof item.createdAt === "string" && typeof item.updatedAt === "string";
+    typeof item.pinned === "boolean" && statusOk &&
+    typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt)) &&
+    typeof item.updatedAt === "string" && Number.isFinite(Date.parse(item.updatedAt));
 }
 
 function isSafeEntry(entry: MemoryEntry): boolean {
   return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
+}
+
+function isVisibleEntry(entry: MemoryEntry): boolean {
+  return entry.status === "active" && isSafeEntry(entry);
+}
+
+function matchesFilter(entry: MemoryEntry, filter?: EntryFilter): boolean {
+  if (!filter) return true;
+  if (filter.type && entry.type !== filter.type) return false;
+  if (filter.tags?.length) {
+    const available = new Set(entry.tags);
+    for (const tag of uniqueStrings(filter.tags)) {
+      if (!available.has(tag)) return false;
+    }
+  }
+  return true;
 }
 
 function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted" | "rules"> {
@@ -762,7 +938,7 @@ function formatRuleEntry(entry: MemoryEntry, scope: MemoryScope): string {
   ].join(" ");
   const full = entry.content.replace(/\s+/g, " ").trim();
   const body = full.length > 500 ? `${full.slice(0, 499).trimEnd()}…` : full;
-  return `- ${meta}: ${body}`;
+  return neutralizeMemoryTags(`- ${meta}: ${body}`);
 }
 
 function formatIndexEntry(entry: MemoryEntry): string {
@@ -774,7 +950,7 @@ function formatIndexEntry(entry: MemoryEntry): string {
   const excerpt = entry.content.replace(/\s+/g, " ").trim();
   const max = entry.pinned || entry.importance >= 5 ? 220 : 140;
   const body = excerpt.length > max ? `${excerpt.slice(0, max - 1).trimEnd()}…` : excerpt;
-  return `- ${meta}: ${body}`;
+  return neutralizeMemoryTags(`- ${meta}: ${body}`);
 }
 
 function sleep(milliseconds: number): Promise<void> {

@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin";
 import path from "node:path";
 import { MemoryStore, resolveMemoryRoot } from "./memory-store.js";
 import { extractLearnings, isProjectScopedLearning } from "./autolearn.js";
-import { captureRuleFromPrompt, isRuleType, looksLikeStandingRule } from "./rules.js";
+import { captureRuleFromPrompt, explicitRememberText, isRuleType, looksLikeStandingRule } from "./rules.js";
 import { safeSlug } from "./security.js";
 import { MEMORY_TYPES } from "./types.js";
 import type { MemoryConfidence, MemoryContext, MemoryScope, MemorySource, MemoryType, SearchOptions } from "./types.js";
@@ -59,7 +59,7 @@ EXPLICIT: On "remember", "save", "always", or "never" requests, write the memory
 
 LEARN: When enabled, proactively save new durable knowledge you learn about the user or project: stable preferences, verified project facts/decisions, successful fixes, root causes, and failures worth avoiding. Search before adding; update stale or conflicting entries instead of duplicating them. After saving, briefly confirm to the user that you saved it for future chats and sessions. Use saved memories proactively in every later answer and session.
 
-AUTO-SAVE: Explicit rules are captured automatically, and durable user-stated preferences/facts/decisions are auto-saved into the agent's or project's memory. The plugin injects saved memories on every request of every future session; do not ask the user to repeat something that is already in the snapshot. If the snapshot has a relevant entry, apply it without being reminded.
+AUTO-SAVE: Explicit rules are captured automatically, and durable user-stated preferences/facts/decisions are auto-saved as pending review entries. Rules and shared entries you create or change through the tool also start pending. Pending entries are hidden from retrieval and context until the user approves them in the TUI Memory panel; never claim a pending entry is saved and active. The plugin injects saved memories on every request of every future session; do not ask the user to repeat something that is already in the snapshot. If the snapshot has a relevant entry, apply it without being reminded.
 
 SCOPE: agent is private to this agent across projects; project is private to this agent in this OpenCode project; shared is visible to every agent; project_shared is visible to every agent in this project. Use project for repository-specific findings, architecture, commands, and fixes; use agent for reusable techniques and behavior that apply across projects. Default to private scopes. Use shared scopes only for genuinely user-wide knowledge or when the user asks to share. Never copy another agent's private memory. Mutate shared entries only on a direct user request; set source=user_direct or user_correction.
 
@@ -143,7 +143,7 @@ export default Plugin.define({
 
     await ctx.session.hook("context", async (event) => {
       const agentID = safeSlug(event.agent || "default");
-      lastKnownAgent.set(event.sessionID, agentID);
+      setBounded(lastKnownAgent, event.sessionID, agentID);
       const memoryContext = await makeContext(agentID, event.sessionID);
       const requestedBudget = clampNumber(options.contextBudget, 1_000, 8_000, 3_200);
       let memoryText = "";
@@ -186,10 +186,13 @@ export default Plugin.define({
         const memoryContext = await makeContext(agentID, event.sessionID);
         const notices: string[] = [];
 
-        const capturedRule = captureRuleFromPrompt(text);
+        const learnings = extractLearnings(text);
+        const explicit = explicitRememberText(text);
+        const capturedRule = explicit !== undefined && learnings.length > 0 ? undefined : captureRuleFromPrompt(text);
         if (capturedRule) {
+          const projectScoped = projectMemoryEnabled && !!memoryContext.projectRoot && isProjectScopedLearning(capturedRule.content);
           const result = await store.add(memoryContext, {
-            scope: "agent",
+            scope: projectScoped ? "project" : "agent",
             type: capturedRule.type,
             title: capturedRule.title,
             content: capturedRule.content,
@@ -198,13 +201,14 @@ export default Plugin.define({
             confidence: "explicit",
             source: "user_correction",
             pinned: true,
+            status: "pending",
           });
-          if (result.created) notices.push(`standing rule ${result.entry.id}: ${result.entry.title}`);
+          if (result.created) notices.push(`pending ${capturedRule.type} ${result.entry.id}: ${result.entry.title}`);
         }
 
-        for (const learned of extractLearnings(text)) {
+        for (const learned of learnings) {
           try {
-            const projectScoped = projectMemoryEnabled && !!memoryContext.projectRoot && isProjectScopedLearning(text);
+            const projectScoped = projectMemoryEnabled && !!memoryContext.projectRoot && isProjectScopedLearning(learned.content);
             const result = await store.add(memoryContext, {
               scope: projectScoped ? "project" : "agent",
               type: learned.type,
@@ -214,8 +218,9 @@ export default Plugin.define({
               importance: learned.importance,
               confidence: "explicit",
               source: "user_direct",
+              status: "pending",
             });
-            if (result.created) notices.push(`${learned.type} ${result.entry.id}: ${result.entry.title}`);
+            if (result.created) notices.push(`pending ${learned.type} ${result.entry.id}: ${result.entry.title}`);
           } catch (error) {
             console.warn(`[opencode-persistance-memory] auto-learn skipped: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -224,7 +229,7 @@ export default Plugin.define({
         if (notices.length) {
           const list = pendingNotices.get(event.sessionID) ?? [];
           list.push(...notices);
-          pendingNotices.set(event.sessionID, list);
+          setBounded(pendingNotices, event.sessionID, list);
         }
       } catch (error) {
         console.warn(`[opencode-persistance-memory] auto-capture failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -240,9 +245,9 @@ export default Plugin.define({
         event.messages.push({
           text: [
             "<persistent-memory-notice>",
-            "Saved to persistent memory for future chats and sessions:",
+            "Queued in persistent memory for the user's review (pending entries are not active until approved in the TUI Memory panel):",
             ...notices.map((notice) => `- ${notice}`),
-            "Briefly tell the user in one short sentence that you saved this for future use.",
+            "Briefly tell the user these memories are waiting for approval in the TUI Memory panel.",
             "</persistent-memory-notice>",
           ].join("\n"),
           description: "memory auto-save notice",
@@ -258,7 +263,7 @@ export default Plugin.define({
           return;
         }
         if (lastRuleReminder.get(event.sessionID) === rules) return;
-        lastRuleReminder.set(event.sessionID, rules);
+        setBounded(lastRuleReminder, event.sessionID, rules);
         event.messages.push({
           text: [
             "<persistent-memory-rules>",
@@ -282,9 +287,10 @@ export default Plugin.define({
         name: "memory",
         description: [
           "Manage persistent memory for the CURRENT agent. This tool is the only supported way to write memory. When the user references earlier chats, preferences, or saved facts, search and read memory before answering.",
-          "Actions: add (save durable knowledge), search (retrieve relevant memories; falls back to the most important visible ones when nothing matches), read (fetch full text by ID), list, update, forget, pin, status.",
+          "Actions: add (save durable knowledge), search (retrieve relevant memories; supports type and tags filters and falls back to the most important visible ones when nothing matches), read (fetch full text by ID), list (supports type and tags filters), update, forget, pin, status.",
           "Scopes: agent (private to this agent across projects), project (private to this agent in this project), shared (readable by every agent), project_shared (readable by every agent in this project).",
           "Search defaults to all memory visible to this agent and never searches another agent's private memory; all is only an alias for those visible scopes. Add defaults to agent scope; select project for repository-specific knowledge. Shared scopes require source=user_direct or user_correction, enforcing an explicit user decision to share across agents.",
+          "Rules and shared entries created or changed by you, plus auto-captured entries, are saved as pending user review. Pending entries are hidden from retrieval and context until the user approves them in the TUI Memory panel; there is no tool action to approve them.",
           "Memory is stored locally as editable Markdown. Secrets are blocked. Keep entries short and reusable.",
         ].join(" "),
         options: { namespace: "persistance_memory" },
@@ -313,6 +319,7 @@ export default Plugin.define({
               }
               const type = input.type ?? (looksLikeStandingRule(input.content) ? "rule" : "fact");
               const hardRule = isRuleType(type) && isDirectUserSource(input.source);
+              const requiresReview = isRuleType(type) || isSharedScope(scope);
               const result = await store.add(memoryContext, {
                 scope,
                 type,
@@ -323,20 +330,32 @@ export default Plugin.define({
                 ...(input.confidence ? { confidence: input.confidence } : {}),
                 ...(input.source ? { source: input.source } : {}),
                 ...(input.pinned !== undefined ? { pinned: input.pinned } : hardRule ? { pinned: true } : {}),
+                ...(requiresReview ? { status: "pending" as const } : {}),
               });
-              if (!result.created) return { content: `Already stored as ${result.entry.id}; no duplicate was created (${scope} scope).` };
+              if (!result.created) {
+                if (result.entry.status === "pending") return { content: "A matching memory is already awaiting user review; no duplicate was created." };
+                return { content: `Already stored as ${result.entry.id}; no duplicate was created (${scope} scope).` };
+              }
+              if (result.entry.status === "pending") {
+                return { content: `Queued ${result.entry.id} in ${scope} memory for required user review. It is not active or visible in context until the user approves it in the TUI Memory panel. Briefly tell the user it is waiting for approval.` };
+              }
               return { content: `Saved ${result.entry.id} in ${scope} memory (${agentID}). It is available immediately in this and all future chats and sessions. Briefly tell the user you saved it for future use.` };
             }
 
             if (action === "search") {
               if (!input.query?.trim()) return { content: "Missing required field: query." };
+              const filter = {
+                ...(input.type ? { type: input.type } : {}),
+                ...(input.tags ? { tags: input.tags } : {}),
+              };
               const results = await store.search(memoryContext, {
                 query: input.query,
                 scope: requestedScope as NonNullable<SearchOptions["scope"]>,
                 limit: input.limit ?? 6,
+                ...filter,
               });
               if (!results.length) {
-                const fallback = await store.list(memoryContext, requestedScope as SearchOptions["scope"], input.limit ?? 6);
+                const fallback = await store.list(memoryContext, requestedScope as SearchOptions["scope"], input.limit ?? 6, filter);
                 if (!fallback.length) return { content: "No memories saved in the current agent's accessible scopes." };
                 return { content: [
                   "No keyword match. Most important visible memories (use action=read id=<id> for full text):",
@@ -359,7 +378,10 @@ export default Plugin.define({
             }
 
             if (action === "list") {
-              const entries = await store.list(memoryContext, requestedScope as SearchOptions["scope"], input.limit ?? 20);
+              const entries = await store.list(memoryContext, requestedScope as SearchOptions["scope"], input.limit ?? 20, {
+                ...(input.type ? { type: input.type } : {}),
+                ...(input.tags ? { tags: input.tags } : {}),
+              });
               if (!entries.length) return { content: "No memories found in the selected accessible scopes." };
               return { content: entries.map(({ entry, scope }) =>
                 `- ${entry.id} [${scope}; ${entry.type}; ${entry.pinned ? "pinned" : `importance ${entry.importance}/5`}] ${entry.title}`,
@@ -373,6 +395,8 @@ export default Plugin.define({
               if (isSharedScope(existing.scope) && !isDirectUserSource(input.source)) {
                 return { content: "Updating shared memory requires a direct user request. Retry with source=user_direct or user_correction only when the user actually asked to change shared knowledge." };
               }
+              const updatedType = input.type ?? existing.entry.type;
+              const requiresReview = isRuleType(updatedType) || isSharedScope(existing.scope);
               const updated = await store.update(memoryContext, {
                 id: input.id,
                 ...(requestedScope ? { scope: requestedScope as MemoryScope | "current" } : {}),
@@ -384,8 +408,12 @@ export default Plugin.define({
                 ...(input.confidence ? { confidence: input.confidence } : {}),
                 ...(input.source ? { source: input.source } : {}),
                 ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+                ...(requiresReview ? { status: "pending" as const } : {}),
                 ...(input.reason ? { reason: input.reason } : {}),
               });
+              if (updated.entry.status === "pending") {
+                return { content: `Updated ${updated.entry.id} in ${updated.scope} memory; it is queued for required user review and hidden until approved in the TUI Memory panel.` };
+              }
               return { content: `Updated ${updated.entry.id} in ${updated.scope} memory.` };
             }
 
@@ -418,6 +446,7 @@ export default Plugin.define({
                 `Active agent: ${status.agentId}`,
                 status.project ? `Project: ${status.project}` : "Project: unavailable",
                 `Visible entries: shared=${status.counts.shared}, agent=${status.counts.agent}, project=${status.counts.project}, project_shared=${status.counts.project_shared}`,
+                `Pending review: ${status.pending} (approve or reject in the TUI Memory panel)`,
               ].join("\n") };
             }
 
@@ -480,4 +509,13 @@ function isDirectUserSource(source: MemorySource | undefined): boolean {
 function clampNumber(value: number | undefined, min: number, max: number, fallback: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max = 500): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
 }

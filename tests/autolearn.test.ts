@@ -21,3 +21,10 @@ test("questions, transient notes and rule prompts are not auto-learned as facts"
   assert.deepEqual(extractLearnings("Remember this: never edit generated files."), []);
   assert.deepEqual(extractLearnings("What should I do next?"), []);
 });
+
+test("auto-learn capture ignores long prose unless prefixed with !remember", () => {
+  assert.deepEqual(extractLearnings("I prefer " + "very long prose ".repeat(40)), []);
+  const explicit = extractLearnings("!remember I prefer short answers.");
+  assert.equal(explicit.length, 1);
+  assert.equal(explicit[0]?.type, "preference");
+});

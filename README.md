@@ -64,18 +64,18 @@ Writing to `shared` or `project_shared` requires `source: "user_direct"` or `"us
 
 `persistance_memory_memory` supports these actions:
 
-- `add` — save a memory (defaults to `agent` scope); rules and shared entries start as `pending` user review
+- `add` — save a memory immediately as active (defaults to `agent` scope)
 - `search` — keyword search (plurals and hyphenated tags normalized), ranked by match, importance, confidence, recency, and exact-phrase matches; supports `type` and `tags` filters (all listed tags must match); falls back to the most important visible entries when nothing matches
 - `read` — fetch one entry by ID
 - `list` — list visible entries; supports `type` and `tags` filters
-- `update` — edit an entry; changing `type` moves it to the right file; previous content is archived; changing a rule or shared entry re-queues it for review
+- `update` — edit an entry; changing `type` moves it to the right file; previous content is archived
 - `forget` — delete an entry (a copy is archived to `archive/history.md`; secret-like fields are redacted)
-- `pin` — pin or unpin an entry; changing a rule or shared entry re-queues it for review
-- `status` — show the memory root, project, per-scope counts, and pending review count
+- `pin` — pin or unpin an entry
+- `status` — show the memory root, project, and per-scope counts
 
-## Review queue
+## Saving behavior
 
-Auto-captured entries (explicit `!remember` directives and standing-rule/phrase capture) and entries for rules (`rule`, `correction`, `failure`) or shared scopes created or changed through the model tool start with `status: "pending"`. Pending entries are hidden from snapshots, search, list, read, and active counts until the user approves them in the TUI Memory panel (sidebar review queue). There is no tool action to approve pending memory; a model-supplied `source` is never treated as approval. Rejected entries stay on disk hidden. Entries written by older versions without a `status` field are treated as `active`.
+All memories — tool writes, rules, shared entries, and auto-captured entries — are saved as `active` immediately. There is no pending review queue. When the plugin auto-captures something from a prompt, it adds a small notice at the start of the turn so the agent briefly tells the user it remembered it in persistent memory. `pending` and `rejected` statuses in existing files are still recognized for compatibility; a missing status means `active`.
 
 Example:
 
@@ -95,13 +95,13 @@ Example:
 
 ## How memory reaches the model
 
-The plugin injects a short policy block telling the agent when to save memories and how to choose a scope. When `autoLearn` is on, that includes saving explicit "remember this" requests, corrections, stable preferences, verified fixes, and failures worth avoiding. Automatic capture only runs for short prompt directives (up to 400 characters) or prompts explicitly prefixed with `!remember`, and captured entries are queued as pending review.
+The plugin injects a short policy block telling the agent when to save memories and how to choose a scope. When `autoLearn` is on, that includes saving explicit "remember this" requests, corrections, stable preferences, verified fixes, and failures worth avoiding. Automatic capture only runs for short prompt directives (up to 400 characters) or prompts explicitly prefixed with `!remember`, and captured entries are saved active immediately with a brief remembered notice.
 
 Standing rules (`rule`, `correction`, `failure`) are always injected first in a dedicated **MANDATORY STANDING RULES** section with their full text, before ordinary facts compete for the context budget. They are also re-injected at the start of every turn as a short user-message reminder so the model cannot drift from them mid-session. Injected memory tags are neutralized so entry text cannot close the snapshot or rule reminder blocks.
 
-Explicit user directives such as "never do this again", "don't ever…", "always…", "from now on…", "remember this", or `!remember …` are also captured automatically from the user's prompt and queued as pending, importance-5 rules in the active agent's scope (project scope for project-specific statements) — even if the model forgets to call the memory tool.
+Explicit user directives such as "never do this again", "don't ever…", "always…", "from now on…", "remember this", or `!remember …` are also captured automatically from the user's prompt as active, importance-5 rules in the active agent's scope (project scope for project-specific statements) — even if the model forgets to call the memory tool.
 
-When `autoLearn` is on, durable user-stated knowledge is auto-saved too: preferences ("I prefer…"), decisions ("we decided…", "going forward use…") and stable project facts ("FYI this project uses…") are queued as `preference`, `decision` or `fact` entries pending user review. Project-specific statements go to the active project's private memory when project memory is enabled. Auto-saved entries are announced to the model at the start of the turn so it tells the user they are waiting for approval in the TUI. The model is also instructed to save learnings it discovers while working and confirm each save to the user.
+When `autoLearn` is on, durable user-stated knowledge is auto-saved too: preferences ("I prefer…"), decisions ("we decided…", "going forward use…") and stable project facts ("FYI this project uses…") are saved as active `preference`, `decision` or `fact` entries. Project-specific statements go to the active project's private memory when project memory is enabled. Auto-saved entries are announced to the model at the start of the turn so it briefly tells the user it remembered them in persistent memory. The model is also instructed to save learnings it discovers while working and confirm each save to the user.
 
 A bounded snapshot of relevant memories is injected into context on every request. The model decides when to call the tool for other facts; the plugin does not run a background extraction model.
 
@@ -144,8 +144,8 @@ Secret detection is pattern-based and not a full DLP system. Don't store secrets
 ## Limitations
 
 - Automatic saving of facts discovered by the agent depends on the active model following the injected instructions and calling the tool. Explicit "never/always/remember this" directives, `!remember …` prompts, and user-stated preferences/decisions/facts are captured automatically only for short prompts (up to 400 characters) unless prefixed with `!remember`; keyword detection can miss unusual phrasing.
-- Auto-captured entries, rules, and shared entries created through the model tool stay pending until the local user approves them in the TUI Memory panel; pending entries are not injected into agents.
-- Automatic capture saves to the active agent's private scope (or project scope for project-specific statements). Ask the agent explicitly to share or move a rule to `shared` if other agents need it; approved shared entries remain the user's decision.
+- Auto-captured entries, rules, and shared entries are saved active immediately; there is no manual approval queue. The user only sees a brief remembered notice in the agent's reply.
+- Automatic capture saves to the active agent's private scope (or project scope for project-specific statements). Ask the agent explicitly to share or move a rule to `shared` if other agents need it; shared entries still require an explicit user request.
 - Session snapshots are rebuilt per request (compact excerpts); full text always comes from `read`.
 - Targets OpenCode V2 only.
 - Shared memory is protected by tool-level rules, not by filesystem permissions between agents.

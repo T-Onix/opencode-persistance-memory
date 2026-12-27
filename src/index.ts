@@ -59,7 +59,7 @@ EXPLICIT: On "remember", "save", "always", or "never" requests, write the memory
 
 LEARN: When enabled, proactively save new durable knowledge you learn about the user or project: stable preferences, verified project facts/decisions, successful fixes, root causes, and failures worth avoiding. Search before adding; update stale or conflicting entries instead of duplicating them. After saving, briefly confirm to the user that you saved it for future chats and sessions. Use saved memories proactively in every later answer and session.
 
-AUTO-SAVE: Explicit rules are captured automatically, and durable user-stated preferences/facts/decisions are auto-saved as pending review entries. Rules and shared entries you create or change through the tool also start pending. Pending entries are hidden from retrieval and context until the user approves them in the TUI Memory panel; never claim a pending entry is saved and active. The plugin injects saved memories on every request of every future session; do not ask the user to repeat something that is already in the snapshot. If the snapshot has a relevant entry, apply it without being reminded.
+AUTO-SAVE: Explicit rules are captured automatically, and durable user-stated preferences/facts/decisions are auto-saved as active memories immediately. Rules and shared entries you create or change through the tool are also saved active. There is no pending review queue. The plugin injects saved memories on every request of every future session; do not ask the user to repeat something that is already in the snapshot. If the snapshot has a relevant entry, apply it without being reminded.
 
 SCOPE: agent is private to this agent across projects; project is private to this agent in this OpenCode project; shared is visible to every agent; project_shared is visible to every agent in this project. Use project for repository-specific findings, architecture, commands, and fixes; use agent for reusable techniques and behavior that apply across projects. Default to private scopes. Use shared scopes only for genuinely user-wide knowledge or when the user asks to share. Never copy another agent's private memory. Mutate shared entries only on a direct user request; set source=user_direct or user_correction.
 
@@ -203,9 +203,8 @@ export default Plugin.define({
             confidence: "explicit",
             source: "user_correction",
             pinned: true,
-            status: "pending",
           });
-          if (result.created) notices.push(`pending ${capturedRule.type} ${result.entry.id}: ${result.entry.title}`);
+          if (result.created) notices.push(`${capturedRule.type} ${result.entry.id}: ${result.entry.title}`);
         }
 
         for (const learned of learnings) {
@@ -220,9 +219,8 @@ export default Plugin.define({
               importance: learned.importance,
               confidence: "explicit",
               source: "user_direct",
-              status: "pending",
             });
-            if (result.created) notices.push(`pending ${learned.type} ${result.entry.id}: ${result.entry.title}`);
+            if (result.created) notices.push(`${learned.type} ${result.entry.id}: ${result.entry.title}`);
           } catch (error) {
             console.warn(`[opencode-persistance-memory] auto-learn skipped: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -247,9 +245,9 @@ export default Plugin.define({
         event.messages.push({
           text: [
             "<persistent-memory-notice>",
-            "Queued in persistent memory for the user's review (pending entries are not active until approved in the TUI Memory panel):",
+            "Automatically remembered these in persistent memory (now active):",
             ...notices.map((notice) => `- ${notice}`),
-            "Briefly tell the user these memories are waiting for approval in the TUI Memory panel.",
+            "Briefly tell the user you remembered this in persistent memory.",
             "</persistent-memory-notice>",
           ].join("\n"),
           description: "memory auto-save notice",
@@ -292,7 +290,7 @@ export default Plugin.define({
           "Actions: add (save durable knowledge), search (retrieve relevant memories; supports type and tags filters and falls back to the most important visible ones when nothing matches), read (fetch full text by ID), list (supports type and tags filters), update, forget, pin, status.",
           "Scopes: agent (private to this agent across projects), project (private to this agent in this project), shared (readable by every agent), project_shared (readable by every agent in this project).",
           "Search defaults to all memory visible to this agent and never searches another agent's private memory; all is only an alias for those visible scopes. Add defaults to agent scope; select project for repository-specific knowledge. Shared scopes require source=user_direct or user_correction, enforcing an explicit user decision to share across agents.",
-          "Rules and shared entries created or changed by you, plus auto-captured entries, are saved as pending user review. Pending entries are hidden from retrieval and context until the user approves them in the TUI Memory panel; there is no tool action to approve them.",
+          "Rules, shared entries, and auto-captured entries are saved as active memories immediately; there is no review queue. Briefly tell the user whenever you remember something in persistent memory.",
           "Memory is stored locally as editable Markdown. Secrets are blocked. Keep entries short and reusable.",
         ].join(" "),
         options: { namespace: "persistance_memory" },
@@ -321,7 +319,6 @@ export default Plugin.define({
               }
               const type = input.type ?? (looksLikeStandingRule(input.content) ? "rule" : "fact");
               const hardRule = isRuleType(type) && isDirectUserSource(input.source);
-              const requiresReview = isRuleType(type) || isSharedScope(scope);
               const result = await store.add(memoryContext, {
                 scope,
                 type,
@@ -332,16 +329,11 @@ export default Plugin.define({
                 ...(input.confidence ? { confidence: input.confidence } : {}),
                 ...(input.source ? { source: input.source } : {}),
                 ...(input.pinned !== undefined ? { pinned: input.pinned } : hardRule ? { pinned: true } : {}),
-                ...(requiresReview ? { status: "pending" as const } : {}),
               });
               if (!result.created) {
-                if (result.entry.status === "pending") return { content: "A matching memory is already awaiting user review; no duplicate was created." };
                 return { content: `Already stored as ${result.entry.id}; no duplicate was created (${scope} scope).` };
               }
-              if (result.entry.status === "pending") {
-                return { content: `Queued ${result.entry.id} in ${scope} memory for required user review. It is not active or visible in context until the user approves it in the TUI Memory panel. Briefly tell the user it is waiting for approval.` };
-              }
-              return { content: `Saved ${result.entry.id} in ${scope} memory (${agentID}). It is available immediately in this and all future chats and sessions. Briefly tell the user you saved it for future use.` };
+              return { content: `Saved ${result.entry.id} in ${scope} memory (${agentID}). It is active immediately in this and all future chats and sessions. Briefly tell the user you remembered it in persistent memory.` };
             }
 
             if (action === "search") {
@@ -397,8 +389,6 @@ export default Plugin.define({
               if (isSharedScope(existing.scope) && !isDirectUserSource(input.source)) {
                 return { content: "Updating shared memory requires a direct user request. Retry with source=user_direct or user_correction only when the user actually asked to change shared knowledge." };
               }
-              const updatedType = input.type ?? existing.entry.type;
-              const requiresReview = isRuleType(existing.entry.type) || isRuleType(updatedType) || isSharedScope(existing.scope);
               const updated = await store.update(memoryContext, {
                 id: input.id,
                 ...(requestedScope ? { scope: requestedScope as MemoryScope | "current" } : {}),
@@ -410,12 +400,8 @@ export default Plugin.define({
                 ...(input.confidence ? { confidence: input.confidence } : {}),
                 ...(input.source ? { source: input.source } : {}),
                 ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-                ...(requiresReview ? { status: "pending" as const } : {}),
                 ...(input.reason ? { reason: input.reason } : {}),
               });
-              if (updated.entry.status === "pending") {
-                return { content: `Updated ${updated.entry.id} in ${updated.scope} memory; it is queued for required user review and hidden until approved in the TUI Memory panel.` };
-              }
               return { content: `Updated ${updated.entry.id} in ${updated.scope} memory.` };
             }
 
@@ -437,17 +423,12 @@ export default Plugin.define({
               if (isSharedScope(existing.scope) && !isDirectUserSource(input.source)) {
                 return { content: "Changing shared-memory priority requires a direct user request. Retry with source=user_direct or user_correction only when the user actually asked for this change." };
               }
-              const requiresReview = isRuleType(existing.entry.type) || isSharedScope(existing.scope);
               const result = await store.update(memoryContext, {
                 id: input.id,
                 ...(requestedScope ? { scope: requestedScope as MemoryScope | "current" } : {}),
                 pinned: input.pinned,
                 reason: input.pinned ? "Pinned memory" : "Unpinned memory",
-                ...(requiresReview ? { status: "pending" as const } : {}),
               });
-              if (result.entry.status === "pending") {
-                return { content: `${result.entry.id} ${input.pinned ? "pinned" : "unpinned"}; it is queued for required user review and hidden until approved in the TUI Memory panel.` };
-              }
               return { content: `${result.entry.id} ${input.pinned ? "pinned" : "unpinned"}.` };
             }
 
@@ -458,7 +439,7 @@ export default Plugin.define({
                 `Active agent: ${status.agentId}`,
                 status.project ? `Project: ${status.project}` : "Project: unavailable",
                 `Visible entries: shared=${status.counts.shared}, agent=${status.counts.agent}, project=${status.counts.project}, project_shared=${status.counts.project_shared}`,
-                `Pending review: ${status.pending} (approve or reject in the TUI Memory panel)`,
+                ...(status.pending > 0 ? [`Legacy pending entries: ${status.pending}`] : []),
               ].join("\n") };
             }
 

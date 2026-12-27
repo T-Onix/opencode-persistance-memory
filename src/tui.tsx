@@ -1,8 +1,8 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui";
-import { For, Show, createSignal } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { MemoryStore, resolveMemoryRoot } from "./memory-store.js";
-import type { LocatedEntry, MemoryOverview } from "./types.js";
+import type { MemoryOverview } from "./types.js";
 
 interface PluginOptions {
   enabled?: boolean;
@@ -41,7 +41,6 @@ function Footer(props: { theme: Theme; overview: MemoryOverview | undefined; onO
         {(overview: MemoryOverview) => (
           <text wrapMode="none" fg={props.theme.text.muted}>
             {entryLabel(overview.entries)} · {formatSize(overview.bytes)}
-            {overview.pending > 0 ? ` · ${overview.pending} pending` : ""}
           </text>
         )}
       </Show>
@@ -49,7 +48,7 @@ function Footer(props: { theme: Theme; overview: MemoryOverview | undefined; onO
   );
 }
 
-function Sidebar(props: { theme: Theme; overview: MemoryOverview | undefined; collapsed: boolean; onToggle: () => void; onReview: () => void }) {
+function Sidebar(props: { theme: Theme; overview: MemoryOverview | undefined; collapsed: boolean; onToggle: () => void }) {
   return (
     <box gap={0}>
       <box flexDirection="row" onMouseDown={props.onToggle}>
@@ -71,14 +70,6 @@ function Sidebar(props: { theme: Theme; overview: MemoryOverview | undefined; co
             <text wrapMode="none" fg={props.theme.text.muted}>
               {"  "}shared {overview.scopes.shared} · agents {overview.scopes.agent} · projects {overview.scopes.project} · project shared {overview.scopes.project_shared}
             </text>
-            <Show when={overview.pending > 0}>
-              <box flexDirection="row" onMouseDown={props.onReview}>
-                <text wrapMode="none" fg={props.theme.text.base}>
-                  {"  "}
-                  <b>pending review: {overview.pending} — open queue</b>
-                </text>
-              </box>
-            </Show>
             <text wrapMode="none" fg={props.theme.text.muted}>
               {"  "}agents: {agentSummary(overview)}
             </text>
@@ -87,63 +78,6 @@ function Sidebar(props: { theme: Theme; overview: MemoryOverview | undefined; co
             </text>
           </>
         )}
-      </Show>
-    </box>
-  );
-}
-
-function ReviewDialog(props: {
-  theme: Theme;
-  pending: () => LocatedEntry[];
-  message: () => string;
-  onDecide: (item: LocatedEntry, status: "active" | "rejected") => void;
-}) {
-  return (
-    <box gap={0} paddingLeft={2} paddingRight={2} paddingBottom={1}>
-      <text wrapMode="none" fg={props.theme.text.base}>
-        <b>Memory review queue</b>
-      </text>
-      <text wrapMode="none" fg={props.theme.text.muted}>
-        Pending entries are hidden from agents until you approve them. Click an action below.
-      </text>
-      <Show
-        when={props.pending().length > 0}
-        fallback={
-          <text wrapMode="none" fg={props.theme.text.muted}>
-            No pending memories.
-          </text>
-        }
-      >
-        <For each={props.pending()}>
-          {(item) => (
-            <box gap={0}>
-              <box flexDirection="row" gap={1}>
-                <box onMouseDown={() => props.onDecide(item, "active")}>
-                  <text wrapMode="none" fg={props.theme.text.base}>
-                    <b>[approve]</b>
-                  </text>
-                </box>
-                <box onMouseDown={() => props.onDecide(item, "rejected")}>
-                  <text wrapMode="none" fg={props.theme.text.muted}>
-                    [reject]
-                  </text>
-                </box>
-                <text wrapMode="none" fg={props.theme.text.muted}>
-                  [{item.scope} · {item.entry.type}] {item.entry.title}
-                </text>
-              </box>
-              <text wrapMode="none" fg={props.theme.text.muted}>
-                {"  "}
-                {item.entry.content.replace(/\s+/g, " ").slice(0, 180)}
-              </text>
-            </box>
-          )}
-        </For>
-      </Show>
-      <Show when={props.message()}>
-        <text wrapMode="none" fg={props.theme.text.muted}>
-          {props.message()}
-        </text>
       </Show>
     </box>
   );
@@ -160,7 +94,6 @@ function OverviewDialog(props: { theme: Theme; overview: MemoryOverview | undefi
           <>
             <text wrapMode="none" fg={props.theme.text.muted}>
               {entryLabel(overview.entries)} · {formatSize(overview.bytes)}
-              {overview.pending > 0 ? ` · ${overview.pending} pending review` : ""}
             </text>
             <text wrapMode="none" fg={props.theme.text.muted}>
               Scope · shared {overview.scopes.shared} · agents {overview.scopes.agent} · projects {overview.scopes.project} · project shared {overview.scopes.project_shared}
@@ -190,18 +123,13 @@ export default Plugin.define({
     const store = new MemoryStore({ rootDir: resolveMemoryRoot(options.memoryDir) });
     const theme = context.theme;
     const [overview, setOverview] = createSignal<MemoryOverview | undefined>();
-    const [pending, setPending] = createSignal<LocatedEntry[]>([]);
-    const [reviewMessage, setReviewMessage] = createSignal("");
     const [collapsed, setCollapsed] = createSignal(false);
     let disposed = false;
 
     const refresh = async () => {
       try {
-        const [nextOverview, nextPending] = await Promise.all([store.overview(), store.listPending()]);
-        if (!disposed) {
-          setOverview(nextOverview);
-          setPending(nextPending);
-        }
+        const nextOverview = await store.overview();
+        if (!disposed) setOverview(nextOverview);
       } catch {
         // Unreadable store: keep the last snapshot instead of breaking the footer.
       }
@@ -212,25 +140,6 @@ export default Plugin.define({
     const showOverview = () => {
       context.ui.dialog.show(() => <OverviewDialog theme={theme} overview={overview()} />);
       context.ui.dialog.set({ size: "medium" });
-    };
-
-    const decide = async (item: LocatedEntry, status: "active" | "rejected") => {
-      try {
-        const changed = await store.moderate(item.filePath, item.entry.id, status);
-        setReviewMessage(changed
-          ? `${status === "active" ? "Approved" : "Rejected"} ${item.entry.id}: ${item.entry.title}`
-          : `Memory ${item.entry.id} is no longer pending.`);
-        await refresh();
-      } catch (error) {
-        setReviewMessage(`Review action failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    };
-
-    const showReview = () => {
-      context.ui.dialog.show(() => (
-        <ReviewDialog theme={theme} pending={pending} message={reviewMessage} onDecide={(item, status) => void decide(item, status)} />
-      ));
-      context.ui.dialog.set({ size: "large" });
     };
 
     const unregisterFooter = context.ui.slot({
@@ -245,7 +154,6 @@ export default Plugin.define({
           overview={overview()}
           collapsed={collapsed()}
           onToggle={() => setCollapsed((value) => !value)}
-          onReview={showReview}
         />
       ),
     });

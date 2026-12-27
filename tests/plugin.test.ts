@@ -47,13 +47,13 @@ async function pluginFixture() {
   return { store, hooks, call, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
-test("plugin tool queues rules, shared entries, rule type changes and rule pins for review", async () => {
+test("plugin tool saves rules and shared entries as active immediately", async () => {
   const f = await pluginFixture();
   try {
     const rule = await f.call({ action: "add", type: "rule", content: "Never deploy on Fridays." });
-    assert.match(rule.content, /Queued/);
-    assert.equal((await f.store.listPending()).length, 1);
-    assert.match((await f.call({ action: "search", query: "deploy Fridays" })).content, /No memories saved/);
+    assert.match(rule.content, /Saved mem_/);
+    assert.equal((await f.store.listPending()).length, 0);
+    assert.match((await f.call({ action: "search", query: "deploy Fridays" })).content, /deploy on Fridays/);
 
     const fact = await f.call({ action: "add", type: "fact", content: "The API uses PostgreSQL." });
     assert.match(fact.content, /Saved mem_/);
@@ -62,43 +62,53 @@ test("plugin tool queues rules, shared entries, rule type changes and rule pins 
     const shared = await f.call({
       action: "add", scope: "shared", type: "fact", source: "user_direct", content: "Shared API convention.",
     });
-    assert.match(shared.content, /Queued/);
-    assert.equal((await f.store.listPending()).length, 2);
+    assert.match(shared.content, /Saved mem_/);
+    assert.equal((await f.store.listPending()).length, 0);
+    assert.match((await f.call({ action: "search", query: "Shared API convention" })).content, /Shared API convention/);
 
-    const pendingRule = (await f.store.listPending()).find((item) => item.entry.type === "rule");
-    assert.ok(pendingRule);
-    assert.equal(await f.store.moderate(pendingRule.filePath, pendingRule.entry.id, "active"), true);
-    const demoted = await f.call({ action: "update", id: pendingRule.entry.id, type: "fact" });
-    assert.match(demoted.content, /queued for required user review/);
-    const demotedPending = (await f.store.listPending()).find((item) => item.entry.id === pendingRule.entry.id);
-    assert.ok(demotedPending);
-    assert.equal(await f.store.moderate(demotedPending.filePath, demotedPending.entry.id, "rejected"), true);
+    const ruleId = rule.content.match(/mem_[a-f0-9]{12}/)?.[0];
+    assert.ok(ruleId);
+    const demoted = await f.call({ action: "update", id: ruleId, type: "fact" });
+    assert.match(demoted.content, /Updated mem_/);
+    assert.equal((await f.store.read({ agentId: "hunter" }, ruleId))?.entry.status, "active");
 
     const secondRule = await f.call({ action: "add", type: "rule", content: "Always run tests before reporting." });
-    assert.match(secondRule.content, /Queued/);
-    const fresh = (await f.store.listPending()).find((item) => item.entry.content === "Always run tests before reporting.");
-    assert.ok(fresh);
-    assert.equal(await f.store.moderate(fresh.filePath, fresh.entry.id, "active"), true);
-    const pinned = await f.call({ action: "pin", id: fresh.entry.id, pinned: true });
-    assert.match(pinned.content, /queued for required user review/);
-    assert.ok((await f.store.listPending()).some((item) => item.entry.id === fresh.entry.id));
+    assert.match(secondRule.content, /Saved mem_/);
+    const secondRuleId = secondRule.content.match(/mem_[a-f0-9]{12}/)?.[0];
+    assert.ok(secondRuleId);
+    const pinned = await f.call({ action: "pin", id: secondRuleId, pinned: true });
+    assert.match(pinned.content, /pinned\./);
+    assert.equal((await f.store.read({ agentId: "hunter" }, secondRuleId))?.entry.status, "active");
+    assert.equal((await f.store.listPending()).length, 0);
   } finally {
     await f.cleanup();
   }
 });
 
-test("plugin prompt hook queues explicit mixed directives as pending without dropping the rule", async () => {
+test("plugin prompt hook auto-saves directives as active and announces them", async () => {
   const f = await pluginFixture();
   try {
     const prompt = f.hooks.prompt;
     assert.ok(prompt, "prompt hook is registered");
     await prompt({ sessionID: "session_1", prompt: { text: "!remember Never commit generated files. I prefer short answers." } });
-    const pending = await f.store.listPending();
-    assert.ok(pending.some((item) => item.entry.type === "rule"));
-    assert.ok(pending.some((item) => item.entry.type === "preference"));
+    assert.equal((await f.store.listPending()).length, 0);
+    const entries = await f.store.list({ agentId: "hunter" });
+    assert.ok(entries.some((item) => item.entry.type === "rule" || item.entry.type === "correction"));
+    assert.ok(entries.some((item) => item.entry.type === "preference"));
+    assert.ok(entries.every((item) => item.entry.status === "active"));
 
     await prompt({ sessionID: "session_1", prompt: { text: "Never " + "repeat the same long paragraph ".repeat(30) } });
-    assert.equal((await f.store.listPending()).length, 2);
+    assert.equal((await f.store.list({ agentId: "hunter" })).length, 2);
+
+    const step = f.hooks["experimental.step"];
+    assert.ok(step, "step hook is registered");
+    const messages: Array<{ text: string; description?: string }> = [];
+    await step({ sessionID: "session_1", first: true, messages });
+    const notice = messages.find((message) => message.description === "memory auto-save notice");
+    assert.ok(notice);
+    assert.match(notice.text, /Automatically remembered/);
+    assert.match(notice.text, /remembered this in persistent memory/);
+    assert.doesNotMatch(notice.text, /pending|review|approval/i);
   } finally {
     await f.cleanup();
   }

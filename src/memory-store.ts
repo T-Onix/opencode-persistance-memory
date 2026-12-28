@@ -5,6 +5,7 @@ import path from "node:path";
 import { cleanMarkdown, checkForSecrets, safeSlug, singleLine } from "./security.js";
 import { scoreMemory, similarity } from "./ranking.js";
 import { isRuleType } from "./rules.js";
+import { formatExpiry, isExpiredEntry, isTemporaryEntry, parseTtl } from "./temporary.js";
 import { MEMORY_STATUSES } from "./types.js";
 import type {
   AddMemoryInput,
@@ -49,6 +50,8 @@ interface ParsedMetadata {
   source: MemorySource;
   pinned: boolean;
   status?: MemoryStatus;
+  expiresAt?: string;
+  sessionId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -82,6 +85,18 @@ export interface UpdateMemoryInput {
 export interface ForgetResult {
   removed: number;
   ids: string[];
+}
+
+export interface SweptEntry {
+  id: string;
+  title: string;
+  scope: MemoryScope;
+  reason: string;
+}
+
+export interface SweepOptions {
+  now?: number;
+  sessionId?: string;
 }
 
 export class MemoryStore {
@@ -127,22 +142,41 @@ export class MemoryStore {
     const target = this.targetFor(context, input.scope, input.type);
     await this.ensureParent(target.filePath);
 
-    return this.withLock(target.filePath, async () => {
+    const nowMs = Date.now();
+    let expiresAt: string | undefined;
+    let sessionId: string | undefined;
+    if (input.ttl !== undefined) {
+      const ttl = parseTtl(input.ttl);
+      if (!ttl) throw new Error(`Invalid ttl "${input.ttl}". Use a duration like 30m, 2h, 1d, or "session".`);
+      if (ttl.kind === "session") {
+        if (!input.sessionId) throw new Error("Session-scoped temporary memory requires an active session.");
+        sessionId = input.sessionId;
+      } else {
+        expiresAt = new Date(nowMs + ttl.ms).toISOString();
+      }
+    }
+
+    const outcome = await this.withLock(target.filePath, async () => {
       const document = await this.readDocument(target.filePath, this.headingFor(target, context));
+      const purged = purgeExpiredEntries(document, nowMs);
       const normalized = normalizeForDuplicate(content);
       const duplicate = document.entries.find((entry) =>
         entry.status !== "rejected" && entry.type === input.type && normalizeForDuplicate(entry.content) === normalized,
       );
-      if (duplicate) return { entry: duplicate, created: false, duplicateOf: duplicate.id, scope: input.scope };
+      if (duplicate) {
+        if (purged.length) await this.writeDocument(target.filePath, document);
+        return { result: { entry: duplicate, created: false, duplicateOf: duplicate.id, scope: input.scope } as AddMemoryResult, purged };
+      }
 
       const nearDuplicate = document.entries.find((entry) =>
         entry.status !== "rejected" && entry.type === input.type && similarity(entry.content, content) >= 0.94,
       );
       if (nearDuplicate) {
-        return { entry: nearDuplicate, created: false, duplicateOf: nearDuplicate.id, scope: input.scope };
+        if (purged.length) await this.writeDocument(target.filePath, document);
+        return { result: { entry: nearDuplicate, created: false, duplicateOf: nearDuplicate.id, scope: input.scope } as AddMemoryResult, purged };
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(nowMs).toISOString();
       const entry: MemoryEntry = {
         id: `mem_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
         title: singleLine(input.title ?? firstLine(content)).slice(0, 120) || "Untitled memory",
@@ -154,13 +188,26 @@ export class MemoryStore {
         source: input.source ?? "agent_verified",
         pinned: input.pinned ?? false,
         status: input.status ?? "active",
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(sessionId ? { sessionId } : {}),
         createdAt: now,
         updatedAt: now,
       };
       document.entries.push(entry);
       await this.writeDocument(target.filePath, document);
-      return { entry, created: true, scope: input.scope };
+      return { result: { entry, created: true, scope: input.scope } as AddMemoryResult, purged };
     });
+
+    for (const entry of outcome.purged) {
+      await this.appendHistory({
+        action: "expire",
+        id: entry.id,
+        title: entry.title,
+        reason: "Expired temporary memory",
+        content: entry.content,
+      });
+    }
+    return outcome.result;
   }
 
   async search(context: MemoryContext, options: SearchOptions): Promise<SearchResult[]> {
@@ -352,7 +399,7 @@ export class MemoryStore {
 
   async snapshot(context: MemoryContext, budget: number): Promise<MemorySnapshot> {
     const targets = this.targetsForSearch(context, "current");
-    const groups: Record<keyof Omit<MemorySnapshot, "omitted" | "rules">, string[]> = {
+    const groups: Record<keyof Omit<MemorySnapshot, "omitted" | "rules" | "temporary">, string[]> = {
       sharedUser: [],
       sharedRules: [],
       sharedFacts: [],
@@ -362,21 +409,26 @@ export class MemoryStore {
       projectFacts: [],
       projectSharedFacts: [],
     };
-    const items: Array<{ entry: MemoryEntry; group: keyof typeof groups; scope: MemoryScope; rule: boolean }> = [];
+    const now = Date.now();
+    const items: Array<{ entry: MemoryEntry; group: keyof typeof groups; scope: MemoryScope; rule: boolean; temporary: boolean }> = [];
 
     for (const target of targets) {
       const doc = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
       const group = snapshotGroup(target);
       for (const entry of doc.entries) {
-        if (isVisibleEntry(entry)) items.push({ entry, group, scope: target.scope, rule: isRuleType(entry.type) });
+        if (isVisibleEntry(entry, now)) {
+          const temporary = isTemporaryEntry(entry);
+          items.push({ entry, group, scope: target.scope, rule: isRuleType(entry.type) && !temporary, temporary });
+        }
       }
       if (doc.manual.trim() && checkForSecrets(doc.manual).safe) {
-        items.push({ entry: this.manualAsEntry(doc.manual, target), group, scope: target.scope, rule: false });
+        items.push({ entry: this.manualAsEntry(doc.manual, target), group, scope: target.scope, rule: false, temporary: false });
       }
     }
 
-    // Rules always come first: they must never be crowded out by ordinary facts.
-    const priority = (item: (typeof items)[number]) => item.rule ? 0 : item.entry.pinned ? 1 : item.entry.type === "preference" ? 2 : 3;
+    // Rules always come first: they must never be crowded out by ordinary facts. Temporary entries come next.
+    const priority = (item: (typeof items)[number]) =>
+      item.rule ? 0 : item.temporary ? 1 : item.entry.pinned ? 2 : item.entry.type === "preference" ? 3 : 4;
     items.sort((a, b) =>
       priority(a) - priority(b) ||
       Number(b.entry.pinned) - Number(a.entry.pinned) ||
@@ -386,12 +438,16 @@ export class MemoryStore {
     let remaining = Math.max(0, budget);
     let omitted = 0;
     const rules: string[] = [];
+    const temporary: string[] = [];
     for (const item of items) {
       let line: string | undefined;
       if (item.rule) {
         const full = formatRuleEntry(item.entry, item.scope);
         const short = formatIndexEntry(item.entry);
         line = full.length + 2 <= remaining ? full : short.length + 2 <= remaining ? short : undefined;
+      } else if (item.temporary) {
+        const short = formatTemporaryEntry(item.entry, item.scope, now);
+        line = short.length + 2 <= remaining ? short : undefined;
       } else {
         const short = formatIndexEntry(item.entry);
         line = short.length + 2 <= remaining ? short : undefined;
@@ -404,6 +460,8 @@ export class MemoryStore {
       if (item.rule) {
         rules.push(line);
         if (item.group === "sharedRules" || item.group === "agentRules") groups[item.group].push(line);
+      } else if (item.temporary) {
+        temporary.push(line);
       } else {
         groups[item.group].push(line);
       }
@@ -411,6 +469,7 @@ export class MemoryStore {
 
     return {
       rules: rules.join("\n"),
+      temporary: temporary.join("\n"),
       sharedUser: groups.sharedUser.join("\n"),
       sharedRules: groups.sharedRules.join("\n"),
       sharedFacts: groups.sharedFacts.join("\n"),
@@ -423,14 +482,22 @@ export class MemoryStore {
     };
   }
 
-  async status(context: MemoryContext): Promise<{ rootDir: string; agentId: string; project?: string; counts: Record<string, number>; pending: number }> {
+  async status(context: MemoryContext): Promise<{ rootDir: string; agentId: string; project?: string; counts: Record<string, number>; pending: number; temporary: number; nextExpiry?: string }> {
     const targets = this.targetsForSearch(context, "current");
     const counts: Record<string, number> = { shared: 0, agent: 0, project: 0, project_shared: 0 };
+    const now = Date.now();
     let pending = 0;
+    let temporary = 0;
+    let nextExpiry: string | undefined;
     for (const target of targets) {
       const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
       pending += document.entries.filter((entry) => entry.status === "pending").length;
-      counts[target.scope] = (counts[target.scope] ?? 0) + document.entries.filter(isVisibleEntry).length + (document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0);
+      for (const entry of document.entries.filter((candidate) => isVisibleEntry(candidate, now))) {
+        if (!isTemporaryEntry(entry)) continue;
+        temporary += 1;
+        if (entry.expiresAt && (!nextExpiry || timestamp(entry.expiresAt) < timestamp(nextExpiry))) nextExpiry = entry.expiresAt;
+      }
+      counts[target.scope] = (counts[target.scope] ?? 0) + document.entries.filter((entry) => isVisibleEntry(entry, now)).length + (document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0);
     }
     return {
       rootDir: this.rootDir,
@@ -438,7 +505,67 @@ export class MemoryStore {
       ...(context.projectRoot ? { project: context.projectRoot } : {}),
       counts,
       pending,
+      temporary,
+      ...(nextExpiry ? { nextExpiry } : {}),
     };
+  }
+
+  /** Remove expired temporary entries and (optionally) entries bound to a finished session. */
+  async sweep(options: SweepOptions = {}): Promise<SweptEntry[]> {
+    const now = options.now ?? Date.now();
+    const files: Array<{ filePath: string; scope: MemoryScope }> = [];
+    const names = ["USER.md", "STANDING.md", "MEMORY.md"];
+    for (const name of names) files.push({ filePath: path.join(this.rootDir, "shared", name), scope: "shared" });
+    for (const agent of await listDirectories(path.join(this.rootDir, "agents"))) {
+      for (const name of names) files.push({ filePath: path.join(this.rootDir, "agents", agent, name), scope: "agent" });
+    }
+    for (const project of await listDirectories(path.join(this.rootDir, "projects"))) {
+      files.push({ filePath: path.join(this.rootDir, "projects", project, "shared", "MEMORY.md"), scope: "project_shared" });
+      for (const agent of await listDirectories(path.join(this.rootDir, "projects", project, "agents"))) {
+        files.push({ filePath: path.join(this.rootDir, "projects", project, "agents", agent, "MEMORY.md"), scope: "project" });
+      }
+    }
+
+    const removed: SweptEntry[] = [];
+    for (const file of files) {
+      let swept: Array<{ entry: MemoryEntry; reason: string }> = [];
+      try {
+        swept = await this.withLock(file.filePath, async () => {
+          const raw = await this.readRaw(file.filePath);
+          if (!raw) return [];
+          const heading = raw.match(/^# ([^\n]*)/)?.[1]?.trim() || "Memory";
+          const document = this.parseDocument(raw, heading);
+          const entries: Array<{ entry: MemoryEntry; reason: string }> = [];
+          document.entries = document.entries.filter((entry) => {
+            if (isExpiredEntry(entry, now)) {
+              entries.push({ entry, reason: "Expired temporary memory" });
+              return false;
+            }
+            if (options.sessionId && entry.sessionId === options.sessionId) {
+              entries.push({ entry, reason: "Task finished; session temporary memory cleared" });
+              return false;
+            }
+            return true;
+          });
+          if (entries.length) await this.writeDocument(file.filePath, document);
+          return entries;
+        });
+      } catch (error) {
+        console.warn(`[opencode-persistance-memory] sweep skipped ${path.basename(file.filePath)}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      for (const { entry, reason } of swept) {
+        removed.push({ id: entry.id, title: entry.title, scope: file.scope, reason });
+        await this.appendHistory({
+          action: options.sessionId && entry.sessionId === options.sessionId ? "session-end" : "expire",
+          id: entry.id,
+          title: entry.title,
+          reason,
+          content: entry.content,
+        });
+      }
+    }
+    return removed;
   }
 
   async overview(): Promise<MemoryOverview> {
@@ -447,6 +574,8 @@ export class MemoryStore {
     const agents = new Map<string, number>();
     let bytes = 0;
     let pending = 0;
+    let temporary = 0;
+    const now = Date.now();
     const files = ["USER.md", "STANDING.md", "MEMORY.md"];
 
     const countFile = async (filePath: string, scope: MemoryScope, agentName?: string) => {
@@ -460,8 +589,9 @@ export class MemoryStore {
       if (!raw) return 0;
       bytes += Buffer.byteLength(raw, "utf8");
       const document = this.parseDocument(raw, "");
-      const safeEntries = document.entries.filter(isVisibleEntry);
+      const safeEntries = document.entries.filter((entry) => isVisibleEntry(entry, now));
       pending += document.entries.filter((entry) => entry.status === "pending").length;
+      temporary += safeEntries.filter(isTemporaryEntry).length;
       for (const entry of safeEntries) types.set(entry.type, (types.get(entry.type) ?? 0) + 1);
       const manual = document.manual.trim() && checkForSecrets(document.manual).safe ? 1 : 0;
       const count = safeEntries.length + manual;
@@ -489,6 +619,7 @@ export class MemoryStore {
       rootDir: this.rootDir,
       entries: scopes.shared + scopes.agent + scopes.project + scopes.project_shared,
       pending,
+      temporary,
       bytes,
       scopes,
       agents: [...agents.entries()].filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).map(([name, entries]) => ({ name, entries })),
@@ -677,6 +808,8 @@ export class MemoryStore {
         source: entry.source,
         pinned: entry.pinned,
         ...(entry.status !== "active" ? { status: entry.status } : {}),
+        ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
+        ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
         createdAt: entry.createdAt,
         updatedAt: entry.updatedAt,
       };
@@ -894,6 +1027,8 @@ function isValidMetadata(value: unknown): value is ParsedMetadata {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<ParsedMetadata>;
   const statusOk = item.status === undefined || (typeof item.status === "string" && STATUS_SET.has(item.status));
+  const expiresOk = item.expiresAt === undefined || (typeof item.expiresAt === "string" && Number.isFinite(Date.parse(item.expiresAt)));
+  const sessionOk = item.sessionId === undefined || (typeof item.sessionId === "string" && item.sessionId.length > 0 && item.sessionId.length <= 120);
   return typeof item.id === "string" && /^mem_[a-f0-9]{12}$/i.test(item.id) &&
     typeof item.title === "string" && item.title.length <= 120 &&
     typeof item.type === "string" && ["preference", "rule", "correction", "lesson", "failure", "workflow", "fact", "decision"].includes(item.type) &&
@@ -901,7 +1036,7 @@ function isValidMetadata(value: unknown): value is ParsedMetadata {
     typeof item.importance === "number" && Number.isInteger(item.importance) && item.importance >= 1 && item.importance <= 5 &&
     ["explicit", "verified", "inferred"].includes(String(item.confidence)) &&
     ["user_direct", "user_correction", "agent_verified", "project_observation"].includes(String(item.source)) &&
-    typeof item.pinned === "boolean" && statusOk &&
+    typeof item.pinned === "boolean" && statusOk && expiresOk && sessionOk &&
     typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt)) &&
     typeof item.updatedAt === "string" && Number.isFinite(Date.parse(item.updatedAt));
 }
@@ -910,8 +1045,8 @@ function isSafeEntry(entry: MemoryEntry): boolean {
   return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
 }
 
-function isVisibleEntry(entry: MemoryEntry): boolean {
-  return entry.status === "active" && isSafeEntry(entry);
+function isVisibleEntry(entry: MemoryEntry, now = Date.now()): boolean {
+  return entry.status === "active" && isSafeEntry(entry) && !isExpiredEntry(entry, now);
 }
 
 function matchesFilter(entry: MemoryEntry, filter?: EntryFilter): boolean {
@@ -926,7 +1061,7 @@ function matchesFilter(entry: MemoryEntry, filter?: EntryFilter): boolean {
   return true;
 }
 
-function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted" | "rules"> {
+function snapshotGroup(target: FileTarget): keyof Omit<MemorySnapshot, "omitted" | "rules" | "temporary"> {
   if (target.scope === "shared") return target.kind === "user" ? "sharedUser" : target.kind === "standing" ? "sharedRules" : "sharedFacts";
   if (target.scope === "agent") return target.kind === "user" ? "agentUser" : target.kind === "standing" ? "agentRules" : "agentFacts";
   return target.scope === "project" ? "projectFacts" : "projectSharedFacts";
@@ -940,6 +1075,24 @@ function formatRuleEntry(entry: MemoryEntry, scope: MemoryScope): string {
   ].join(" ");
   const full = entry.content.replace(/\s+/g, " ").trim();
   const body = full.length > 500 ? `${full.slice(0, 499).trimEnd()}…` : full;
+  return neutralizeMemoryTags(`- ${meta}: ${body}`);
+}
+
+function purgeExpiredEntries(document: MemoryDocument, now: number): MemoryEntry[] {
+  const expired: MemoryEntry[] = [];
+  document.entries = document.entries.filter((entry) => {
+    if (!isExpiredEntry(entry, now)) return true;
+    expired.push(entry);
+    return false;
+  });
+  return expired;
+}
+
+function formatTemporaryEntry(entry: MemoryEntry, scope: MemoryScope, now: number): string {
+  const expiry = entry.expiresAt ? `expires in ${formatExpiry(entry.expiresAt, now)}` : "cleared when task finishes";
+  const meta = `[${entry.id}] ${entry.title} (temp · ${expiry} · ${scope})`;
+  const excerpt = entry.content.replace(/\s+/g, " ").trim();
+  const body = excerpt.length > 200 ? `${excerpt.slice(0, 199).trimEnd()}…` : excerpt;
   return neutralizeMemoryTags(`- ${meta}: ${body}`);
 }
 

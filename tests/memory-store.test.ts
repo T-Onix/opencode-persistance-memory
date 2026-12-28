@@ -512,6 +512,87 @@ test("archive history is bounded and redacts secret-like forgotten content", asy
   }
 });
 
+test("temporary memories are visible until expiry, then hidden and swept", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await f.store.add(context, {
+      scope: "agent", type: "fact", title: "Scratch target", content: "The staging target is 10.0.0.5.", ttl: "25ms",
+    });
+    assert.ok(saved.entry.expiresAt);
+    assert.equal((await f.store.search(context, { query: "staging target" })).length, 1);
+    const snap = await f.store.snapshot(context, 2000);
+    assert.match(snap.temporary, /Scratch target/);
+    assert.match(snap.temporary, /expires in/);
+    assert.doesNotMatch(snap.rules, /staging target/);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal((await f.store.search(context, { query: "staging target" })).length, 0);
+    assert.equal((await f.store.list(context)).length, 0);
+    assert.equal(await f.store.read(context, saved.entry.id), undefined);
+    const expiredSnap = await f.store.snapshot(context, 2000);
+    assert.doesNotMatch(expiredSnap.temporary, /Scratch target/);
+    assert.equal((await f.store.overview()).entries, 0);
+    assert.equal((await f.store.status(context)).temporary, 0);
+
+    const swept = await f.store.sweep();
+    assert.equal(swept.length, 1);
+    assert.equal(swept[0]?.id, saved.entry.id);
+    const history = await readFile(path.join(f.root, "archive", "history.md"), "utf8");
+    assert.match(history, /expire mem_/);
+    assert.match(history, /staging target is 10.0.0.5/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("session-scoped temporary memories are cleared when the session goes idle", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const sessionA = await f.store.add(context, {
+      scope: "agent", type: "fact", content: "Alpha target runs on port 8081.", ttl: "session", sessionId: "ses_a",
+    });
+    const sessionB = await f.store.add(context, {
+      scope: "agent", type: "fact", content: "Beta database listens on port 5433.", ttl: "session", sessionId: "ses_b",
+    });
+    const durable = await f.store.add(context, {
+      scope: "agent", type: "fact", content: "Durable memory stays.",
+    });
+    assert.equal((await f.store.status(context)).temporary, 2);
+    assert.equal((await f.store.overview()).temporary, 2);
+
+    const swept = await f.store.sweep({ sessionId: "ses_a" });
+    assert.deepEqual(swept.map((item) => item.id), [sessionA.entry.id]);
+    assert.equal(await f.store.read(context, sessionA.entry.id), undefined);
+    assert.equal((await f.store.read(context, sessionB.entry.id))?.entry.sessionId, "ses_b");
+    assert.equal((await f.store.read(context, durable.entry.id))?.entry.content, "Durable memory stays.");
+
+    const file = await readFile(path.join(f.root, "agents", "hunter", "MEMORY.md"), "utf8");
+    assert.doesNotMatch(file, /Alpha target runs on port 8081/);
+    assert.match(file, /Beta database listens on port 5433/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("temporary entries round-trip metadata and temp rules never become standing rules", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const tempRule = await f.store.add(context, {
+      scope: "agent", type: "rule", title: "Temporary rule", content: "Temporarily allow staging writes.", ttl: "2h",
+    });
+    const read = await f.store.read(context, tempRule.entry.id);
+    assert.equal(read?.entry.expiresAt, tempRule.entry.expiresAt);
+    const snap = await f.store.snapshot(context, 2000);
+    assert.doesNotMatch(snap.rules, /Temporarily allow staging writes/);
+    assert.match(snap.temporary, /Temporary rule/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("overview reports totals, scopes, agents, projects and types", async () => {
   const f = await fixture();
   try {

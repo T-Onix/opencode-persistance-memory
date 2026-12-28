@@ -40,7 +40,7 @@ function Footer(props: { theme: Theme; overview: MemoryOverview | undefined; onO
       <Show when={props.overview} keyed>
         {(overview: MemoryOverview) => (
           <text wrapMode="none" fg={props.theme.text.muted}>
-            {entryLabel(overview.entries)} · {formatSize(overview.bytes)}
+            {entryLabel(overview.entries)} · {formatSize(overview.bytes)}{overview.temporary > 0 ? ` · temp ${overview.temporary}` : ""}
           </text>
         )}
       </Show>
@@ -74,7 +74,7 @@ function Sidebar(props: { theme: Theme; overview: MemoryOverview | undefined; co
               {"  "}agents: {agentSummary(overview)}
             </text>
             <text wrapMode="none" fg={props.theme.text.muted}>
-              {"  "}projects: {overview.projects} · types: {typeSummary(overview)}
+              {"  "}projects: {overview.projects} · types: {typeSummary(overview)}{overview.temporary > 0 ? ` · temp ${overview.temporary}` : ""}
             </text>
           </>
         )}
@@ -93,7 +93,7 @@ function OverviewDialog(props: { theme: Theme; overview: MemoryOverview | undefi
         {(overview: MemoryOverview) => (
           <>
             <text wrapMode="none" fg={props.theme.text.muted}>
-              {entryLabel(overview.entries)} · {formatSize(overview.bytes)}
+              {entryLabel(overview.entries)} · {formatSize(overview.bytes)} · temporary {overview.temporary}
             </text>
             <text wrapMode="none" fg={props.theme.text.muted}>
               Scope · shared {overview.scopes.shared} · agents {overview.scopes.agent} · projects {overview.scopes.project} · project shared {overview.scopes.project_shared}

@@ -85,6 +85,61 @@ test("plugin tool saves rules and shared entries as active immediately", async (
   }
 });
 
+test("plugin tool and prompt capture temporary memory with expiry and idle cleanup", async () => {
+  const f = await pluginFixture();
+  try {
+    const timed = await f.call({ action: "add", content: "The staging host is 10.0.0.5.", ttl: "30m" });
+    assert.match(timed.content, /temp memory/);
+    assert.match(timed.content, /expires in/);
+    const timedId = timed.content.match(/mem_[a-f0-9]{12}/)?.[0];
+    assert.ok(timedId);
+    assert.match((await f.call({ action: "list" })).content, /temp, expires in 30m/);
+    assert.match((await f.call({ action: "read", id: timedId })).content, /Expires: .*\(in 30m\)/);
+
+    const invalid = await f.call({ action: "add", content: "Bad ttl note.", ttl: "whenever" });
+    assert.match(invalid.content, /Invalid ttl/);
+
+    const session = await f.call({ action: "add", content: "Task scratch fact.", ttl: "session" });
+    assert.match(session.content, /cleared automatically/);
+    assert.match((await f.call({ action: "list" })).content, /temp, until task ends/);
+
+    const prompt = f.hooks.prompt;
+    assert.ok(prompt, "prompt hook is registered");
+    await prompt({ sessionID: "session_1", prompt: { text: "!temp 2h: The canary token is in the URL." } });
+    await prompt({ sessionID: "session_1", prompt: { text: "Save this for temp memory: the admin bot visits only localhost." } });
+    const entries = await f.store.list({ agentId: "hunter" });
+    const tempNotes = entries.filter((item) => item.entry.tags.includes("temp"));
+    assert.equal(tempNotes.length, 2);
+    assert.ok(tempNotes.some((item) => item.entry.expiresAt));
+    assert.ok(tempNotes.every((item) => item.entry.tags.includes("auto-capture")));
+
+    const step = f.hooks["experimental.step"];
+    assert.ok(step, "step hook is registered");
+    const messages: Array<{ text: string; description?: string }> = [];
+    await step({ sessionID: "session_1", first: true, messages });
+    const notice = messages.find((message) => message.description === "memory auto-save notice");
+    assert.ok(notice);
+    assert.match(notice.text, /temporary mem_/);
+    assert.match(notice.text, /expires in/);
+
+    const status = await f.call({ action: "status" });
+    assert.match(status.content, /Temporary entries: 4/);
+
+    const idle = f.hooks["experimental.idle"];
+    assert.ok(idle, "idle hook is registered");
+    await idle({ sessionID: "session_1", background: [] });
+    assert.equal((await f.store.list({ agentId: "hunter" })).length, 3, "session-scoped temp is cleared on idle");
+
+    const cleanupMessages: Array<{ text: string; description?: string }> = [];
+    await step({ sessionID: "session_1", first: true, messages: cleanupMessages });
+    const cleanup = cleanupMessages.find((message) => message.description === "temporary memory cleanup notice");
+    assert.ok(cleanup);
+    assert.match(cleanup.text, /Task scratch fact/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("plugin prompt hook auto-saves directives as active and announces them", async () => {
   const f = await pluginFixture();
   try {

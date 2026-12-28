@@ -64,10 +64,10 @@ Writing to `shared` or `project_shared` requires `source: "user_direct"` or `"us
 
 `persistance_memory_memory` supports these actions:
 
-- `add` — save a memory immediately as active (defaults to `agent` scope)
+- `add` — save a memory immediately as active (defaults to `agent` scope); pass `ttl` (`30m`, `2h`, `1d`, or `session`) to save it as temporary memory
 - `search` — keyword search (plurals and hyphenated tags normalized), ranked by match, importance, confidence, recency, and exact-phrase matches; supports `type` and `tags` filters (all listed tags must match); falls back to the most important visible entries when nothing matches
 - `read` — fetch one entry by ID
-- `list` — list visible entries; supports `type` and `tags` filters
+- `list` — list visible entries; supports `type` and `tags` filters; temporary entries are marked with their expiry
 - `update` — edit an entry; changing `type` moves it to the right file; previous content is archived
 - `forget` — delete an entry (a copy is archived to `archive/history.md`; secret-like fields are redacted)
 - `pin` — pin or unpin an entry
@@ -92,6 +92,16 @@ Example:
   "source": "project_observation"
 }
 ```
+
+## Temporary memory
+
+Use temporary memory for scratch facts, in-progress findings, and anything the user asks to keep only for a while. It uses the same scopes, files, and tool, plus an optional `ttl`:
+
+- `ttl: "30m"` (also `s`, `m`, `h`, `d`, `w`, `ms`; capped at 30 days) — expires at that time
+- `ttl: "session"` — cleared automatically when the session finishes its task (the `experimental.idle` hook) or when the session ends
+- Prompts starting with `!temp <text>`, `!temp 2h: <text>`, or natural requests like "save this for temp memory: …" and "remember this temporarily for this task: …" are captured automatically with the active agent's private scope (project scope for project-specific statements)
+
+Expired temporary entries are hidden immediately from search, list, read, snapshot, status, and overview. A background sweep (throttled on context builds, on session idle, and on writes to the same file) removes them from disk and records an `expire` / `session-end` entry with secret redaction in `archive/history.md`. Temporary entries never enter the MANDATORY STANDING RULES section, even if typed as a rule; they appear in their own **TEMPORARY MEMORY** section with their expiry, so they can never masquerade as durable instructions. `status` and the TUI show the active temporary count, and clearing session-scoped entries yields a brief notice at the next step.
 
 ## How memory reaches the model
 
@@ -128,7 +138,7 @@ projects/<project>-<hash>/
 archive/history.md
 ```
 
-Entries are Markdown blocks with a JSON metadata comment, including an optional `status` (`active`, `pending`, or `rejected`; missing means `active`). Managed entry content is escaped so literal `<!--` marker text round-trips losslessly. Malformed managed blocks are preserved verbatim and never retrieved as entries. You can edit entries by hand, and free-form Markdown outside managed entry blocks is preserved and included in search. `archive/history.md` is bounded to 256 KB with the oldest records dropped and secret-like archived fields redacted. If an OpenCode project ID is available it is used as the project key, so worktrees share project memory. Otherwise the canonical project path is used.
+Entries are Markdown blocks with a JSON metadata comment, including an optional `status` (`active`, `pending`, or `rejected`; missing means `active`) and optional temporary fields `expiresAt` (ISO timestamp) and `sessionId` (for session-scoped entries). Entries without those fields are durable. Managed entry content is escaped so literal `<!--` marker text round-trips losslessly. Malformed managed blocks are preserved verbatim and never retrieved as entries. You can edit entries by hand, and free-form Markdown outside managed entry blocks is preserved and included in search. `archive/history.md` is bounded to 256 KB with the oldest records dropped and secret-like archived fields redacted. If an OpenCode project ID is available it is used as the project key, so worktrees share project memory. Otherwise the canonical project path is used.
 
 ## Security and safety
 
@@ -147,6 +157,7 @@ Secret detection is pattern-based and not a full DLP system. Don't store secrets
 - Auto-captured entries, rules, and shared entries are saved active immediately; there is no manual approval queue. The user only sees a brief remembered notice in the agent's reply.
 - Automatic capture saves to the active agent's private scope (or project scope for project-specific statements). Ask the agent explicitly to share or move a rule to `shared` if other agents need it; shared entries still require an explicit user request.
 - Session snapshots are rebuilt per request (compact excerpts); full text always comes from `read`.
+- Temporary memory expiry is evaluated on read and swept lazily (throttled during context builds, on writes to the same file, and on session idle). If OpenCode stays closed past an expiry, the entry is still hidden on the next read and cleaned up on the first sweep. Task-scoped cleanup ties entries to the creating session ID; subagents or other sessions are unaffected.
 - Targets OpenCode V2 only.
 - Shared memory is protected by tool-level rules, not by filesystem permissions between agents.
 

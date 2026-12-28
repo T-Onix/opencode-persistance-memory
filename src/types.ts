@@ -28,6 +28,10 @@ export interface MemoryEntry {
   pinned: boolean;
   /** Missing status in an existing file means "active". */
   status: MemoryStatus;
+  /** Temporary entries: absolute expiry time (ISO). Missing means durable. */
+  expiresAt?: string;
+  /** Temporary entries live until the session that created them goes idle. */
+  sessionId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -72,6 +76,9 @@ export interface AddMemoryInput {
   source?: MemorySource;
   pinned?: boolean;
   status?: MemoryStatus;
+  /** Makes the memory temporary: a duration ("30m", "2h", "1d") or "session". */
+  ttl?: string;
+  sessionId?: string;
 }
 
 export interface SearchOptions extends EntryFilter {
@@ -90,6 +97,8 @@ export interface LocatedEntry {
 export interface MemorySnapshot {
   /** All standing rules, corrections and failures, highest priority first, full text. */
   rules: string;
+  /** Active temporary memories with expiry markers. */
+  temporary: string;
   sharedUser: string;
   sharedRules: string;
   sharedFacts: string;
@@ -106,6 +115,7 @@ export interface MemoryOverview {
   rootDir: string;
   entries: number;
   pending: number;
+  temporary: number;
   bytes: number;
   scopes: Record<MemoryScope, number>;
   agents: Array<{ name: string; entries: number }>;

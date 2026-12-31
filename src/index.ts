@@ -189,7 +189,6 @@ export default Plugin.define({
 
     const pendingNotices = new Map<string, string[]>();
     const pendingCleanupNotices = new Map<string, string[]>();
-    const lastRuleReminder = new Map<string, string>();
 
     // Capture explicit "remember this / never do X again" rules and durable user-stated knowledge automatically.
     await ctx.session.hook("prompt", async (event) => {
@@ -323,14 +322,8 @@ export default Plugin.define({
       try {
         const agentID = await resolveAgentID(event.sessionID);
         const memoryContext = await makeContext(agentID, event.sessionID);
-        const snapshot = await store.snapshot(memoryContext, 2_000);
-        const rules = snapshot.rules.trim();
-        if (!rules) {
-          lastRuleReminder.delete(event.sessionID);
-          return;
-        }
-        if (lastRuleReminder.get(event.sessionID) === rules) return;
-        setBounded(lastRuleReminder, event.sessionID, rules);
+        const rules = (await store.standingRules(memoryContext)).trim();
+        if (!rules) return;
         event.messages.push({
           text: [
             "<persistent-memory-rules>",

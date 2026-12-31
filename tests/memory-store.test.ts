@@ -593,6 +593,57 @@ test("temporary entries round-trip metadata and temp rules never become standing
   }
 });
 
+test("long standing rules are never truncated or dropped by the snapshot budget", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const expected: Array<{ id: string; tail: string }> = [];
+    for (let index = 0; index < 6; index += 1) {
+      const tail = `RULE-TAIL-${index}`;
+      const saved = await f.store.add(context, {
+        scope: "agent",
+        type: "rule",
+        title: `Long rule ${index}`,
+        content: `Always follow rule ${index} in full. Rule${index} unique${index} marker${index}. ${"Verbose instruction detail. ".repeat(30)}${tail}`,
+        importance: 5,
+        pinned: true,
+        source: "user_correction",
+        confidence: "explicit",
+      });
+      expected.push({ id: saved.entry.id, tail });
+    }
+    await f.store.add(context, { scope: "agent", type: "fact", title: "Key fact", content: "Keep this fact in the index." });
+    const snapshot = await f.store.snapshot(context, 300);
+    assert.ok(snapshot.rules.length > 300, "rules are exempt from the fact budget");
+    for (const { id, tail } of expected) {
+      assert.match(snapshot.rules, new RegExp(id));
+      assert.match(snapshot.rules, new RegExp(tail), "the end of each rule is preserved");
+    }
+    assert.match(snapshot.agentFacts, /Keep this fact in the index/);
+    assert.equal(await f.store.standingRules(context), snapshot.rules);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("cached reads notice external file edits immediately", async () => {
+  const f = await fixture();
+  try {
+    const context = { agentId: "hunter" };
+    const saved = await f.store.add(context, { scope: "agent", type: "fact", content: "Original alpha marker." });
+    assert.match((await f.store.list(context))[0]!.entry.content, /alpha/);
+    const file = path.join(f.root, "agents", "hunter", "MEMORY.md");
+    const raw = await readFile(file, "utf8");
+    await writeFile(file, raw.replaceAll("Original alpha marker.", "Edited omega marker."), "utf8");
+    const read = await f.store.read(context, saved.entry.id);
+    assert.match(read?.entry.content ?? "", /omega/);
+    assert.equal((await f.store.search(context, { query: "omega" })).length, 1);
+    assert.equal((await f.store.search(context, { query: "alpha" })).length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("overview reports totals, scopes, agents, projects and types", async () => {
   const f = await fixture();
   try {

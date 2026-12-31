@@ -23,13 +23,34 @@ function stem(token: string): string {
   return token;
 }
 
+interface EntryIndex {
+  title: Set<string>;
+  content: Set<string>;
+  tags: Set<string>;
+  phrase: string;
+}
+
+const entryIndexCache = new WeakMap<MemoryEntry, EntryIndex>();
+
+function indexEntry(entry: MemoryEntry): EntryIndex {
+  let index = entryIndexCache.get(entry);
+  if (!index) {
+    index = {
+      title: new Set(tokenize(entry.title)),
+      content: new Set(tokenize(entry.content)),
+      tags: new Set(entry.tags.flatMap(tokenize)),
+      phrase: normalizePhrase(`${entry.title} ${entry.tags.join(" ")} ${entry.content}`),
+    };
+    entryIndexCache.set(entry, index);
+  }
+  return index;
+}
+
 export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now()): number {
   const queryTokens = [...new Set(tokenize(query))];
   if (queryTokens.length === 0) return 0;
 
-  const title = new Set(tokenize(entry.title));
-  const content = new Set(tokenize(entry.content));
-  const tags = new Set(entry.tags.flatMap(tokenize));
+  const { title, content, tags, phrase: entryPhrase } = indexEntry(entry);
   let hits = 0;
   let titleHits = 0;
   let tagHits = 0;
@@ -57,7 +78,7 @@ export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now())
   const confidence = entry.confidence === "explicit" ? 1 : entry.confidence === "verified" ? 0.9 : 0.65;
   const phrase = normalizePhrase(query);
   const phraseBoost = phrase && phrase.includes(" ") && queryTokens.length >= 2 &&
-    normalizePhrase(`${entry.title} ${entry.tags.join(" ")} ${entry.content}`).includes(phrase) ? 0.08 : 0;
+    entryPhrase.includes(phrase) ? 0.08 : 0;
 
   return Math.min(
     1,

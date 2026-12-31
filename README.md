@@ -107,7 +107,7 @@ Expired temporary entries are hidden immediately from search, list, read, snapsh
 
 The plugin injects a short policy block telling the agent when to save memories and how to choose a scope. When `autoLearn` is on, that includes saving explicit "remember this" requests, corrections, stable preferences, verified fixes, and failures worth avoiding. Automatic capture only runs for short prompt directives (up to 400 characters) or prompts explicitly prefixed with `!remember`, and captured entries are saved active immediately with a brief remembered notice.
 
-Standing rules (`rule`, `correction`, `failure`) are always injected first in a dedicated **MANDATORY STANDING RULES** section with their full text, before ordinary facts compete for the context budget. They are also re-injected at the start of every turn as a short user-message reminder so the model cannot drift from them mid-session. Injected memory tags are neutralized so entry text cannot close the snapshot or rule reminder blocks.
+Standing rules (`rule`, `correction`, `failure`) are always injected first in a dedicated **MANDATORY STANDING RULES** section with their full text, before ordinary facts compete for the context budget. They are exempt from `contextBudget`: rules are never truncated or dropped by the budget, so a long rule list or long ordinary memory cannot push them out. They are also re-injected at the start of every turn as a short user-message reminder even when unchanged, so the model cannot drift from them mid-session. Injected memory tags are neutralized so entry text cannot close the snapshot or rule reminder blocks.
 
 Explicit user directives such as "never do this again", "don't ever…", "always…", "from now on…", "remember this", or `!remember …` are also captured automatically from the user's prompt as active, importance-5 rules in the active agent's scope (project scope for project-specific statements) — even if the model forgets to call the memory tool.
 
@@ -115,7 +115,7 @@ When `autoLearn` is on, durable user-stated knowledge is auto-saved too: prefere
 
 A bounded snapshot of relevant memories is injected into context on every request. The model decides when to call the tool for other facts; the plugin does not run a background extraction model.
 
-The snapshot is a compact index (ID, title, metadata, excerpt) rebuilt on every request up to `contextBudget`, so memories added mid-session are visible right away. The model is instructed to call `search`/`read` for full text before answering recall questions.
+The snapshot is a compact index (ID, title, metadata, excerpt) rebuilt on every request up to `contextBudget`, so memories added mid-session are visible right away. Parsed memory files are cached by file metadata and reused until the file changes, so long memory files do not get re-read and re-parsed on every request or on every idle sweep. The model is instructed to call `search`/`read` for full text before answering recall questions.
 
 If a new chat seems to "forget" something, check the scope: `agent` memory is only visible to the same agent, and `project` memory only in the same OpenCode project (re-moving a repo can change its project ID). Save with `shared` or `project_shared` to make a memory visible across agents.
 

@@ -140,6 +140,24 @@ test("plugin tool and prompt capture temporary memory with expiry and idle clean
   }
 });
 
+test("standing rules reminder is injected at the start of every turn even when unchanged", async () => {
+  const f = await pluginFixture();
+  try {
+    await f.call({ action: "add", type: "rule", content: "Always run the full test suite before reporting." });
+    const step = f.hooks["experimental.step"];
+    assert.ok(step);
+    for (let turn = 0; turn < 2; turn += 1) {
+      const messages: Array<{ text: string; description?: string }> = [];
+      await step({ sessionID: "session_1", first: true, messages });
+      const reminder = messages.find((message) => message.description === "persistent memory rules");
+      assert.ok(reminder, `turn ${turn + 1} receives the reminder`);
+      assert.match(reminder.text, /Always run the full test suite before reporting\./);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("plugin prompt hook auto-saves directives as active and announces them", async () => {
   const f = await pluginFixture();
   try {

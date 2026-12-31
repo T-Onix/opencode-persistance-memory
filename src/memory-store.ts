@@ -32,6 +32,15 @@ const ENTRY_CLOSE = "<!-- OPM:END -->";
 const USER_TYPES = new Set<MemoryType>(["preference"]);
 const RULE_TYPES = new Set<MemoryType>(["rule", "correction", "failure"]);
 const STATUS_SET = new Set<string>(MEMORY_STATUSES);
+const entrySafetyCache = new WeakMap<MemoryEntry, boolean>();
+
+interface CachedDocument {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+  document: MemoryDocument;
+}
 
 interface FileTarget {
   scope: MemoryScope;
@@ -105,6 +114,7 @@ export class MemoryStore {
   private readonly maxHistoryBytes: number;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private readonly documentCache = new Map<string, CachedDocument>();
 
   constructor(config: StoreConfig) {
     this.rootDir = path.resolve(config.rootDir);
@@ -397,6 +407,25 @@ export class MemoryStore {
     return this.update(context, { id, scope, pinned, reason: pinned ? "Pinned memory" : "Unpinned memory" });
   }
 
+  /** All visible standing rules, full text, independent of the snapshot budget. */
+  async standingRules(context: MemoryContext): Promise<string> {
+    const now = Date.now();
+    const collected: Array<{ entry: MemoryEntry; scope: MemoryScope }> = [];
+    for (const target of this.targetsForSearch(context, "current")) {
+      const doc = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+      for (const entry of doc.entries) {
+        if (isVisibleEntry(entry, now) && isRuleType(entry.type) && !isTemporaryEntry(entry)) {
+          collected.push({ entry, scope: target.scope });
+        }
+      }
+    }
+    collected.sort((a, b) =>
+      Number(b.entry.pinned) - Number(a.entry.pinned) ||
+      b.entry.importance - a.entry.importance ||
+      timestamp(b.entry.updatedAt) - timestamp(a.entry.updatedAt));
+    return collected.map(({ entry, scope }) => formatRuleEntry(entry, scope)).join("\n");
+  }
+
   async snapshot(context: MemoryContext, budget: number): Promise<MemorySnapshot> {
     const targets = this.targetsForSearch(context, "current");
     const groups: Record<keyof Omit<MemorySnapshot, "omitted" | "rules" | "temporary">, string[]> = {
@@ -426,7 +455,7 @@ export class MemoryStore {
       }
     }
 
-    // Rules always come first: they must never be crowded out by ordinary facts. Temporary entries come next.
+    // Rules always come first and never compete with the budget: they must never be truncated or crowded out.
     const priority = (item: (typeof items)[number]) =>
       item.rule ? 0 : item.temporary ? 1 : item.entry.pinned ? 2 : item.entry.type === "preference" ? 3 : 4;
     items.sort((a, b) =>
@@ -440,31 +469,22 @@ export class MemoryStore {
     const rules: string[] = [];
     const temporary: string[] = [];
     for (const item of items) {
-      let line: string | undefined;
       if (item.rule) {
         const full = formatRuleEntry(item.entry, item.scope);
-        const short = formatIndexEntry(item.entry);
-        line = full.length + 2 <= remaining ? full : short.length + 2 <= remaining ? short : undefined;
-      } else if (item.temporary) {
-        const short = formatTemporaryEntry(item.entry, item.scope, now);
-        line = short.length + 2 <= remaining ? short : undefined;
-      } else {
-        const short = formatIndexEntry(item.entry);
-        line = short.length + 2 <= remaining ? short : undefined;
+        rules.push(full);
+        if (item.group === "sharedRules" || item.group === "agentRules") groups[item.group].push(full);
+        continue;
       }
-      if (!line) {
+      const line = item.temporary
+        ? formatTemporaryEntry(item.entry, item.scope, now)
+        : formatIndexEntry(item.entry);
+      if (line.length + 2 > remaining) {
         omitted += 1;
         continue;
       }
       remaining -= line.length + 2;
-      if (item.rule) {
-        rules.push(line);
-        if (item.group === "sharedRules" || item.group === "agentRules") groups[item.group].push(line);
-      } else if (item.temporary) {
-        temporary.push(line);
-      } else {
-        groups[item.group].push(line);
-      }
+      if (item.temporary) temporary.push(line);
+      else groups[item.group].push(line);
     }
 
     return {
@@ -530,6 +550,12 @@ export class MemoryStore {
     for (const file of files) {
       let swept: Array<{ entry: MemoryEntry; reason: string }> = [];
       try {
+        // Cheap check from the cached parse: only lock files that actually have something to remove.
+        const peek = await this.readCachedDocument(file.filePath, "Memory");
+        const candidate = peek.entries.some((entry) =>
+          isExpiredEntry(entry, now) || (!!options.sessionId && entry.sessionId === options.sessionId),
+        );
+        if (!candidate) continue;
         swept = await this.withLock(file.filePath, async () => {
           const raw = await this.readRaw(file.filePath);
           if (!raw) return [];
@@ -579,16 +605,17 @@ export class MemoryStore {
     const files = ["USER.md", "STANDING.md", "MEMORY.md"];
 
     const countFile = async (filePath: string, scope: MemoryScope, agentName?: string) => {
-      let raw = "";
+      let document: MemoryDocument;
       try {
-        raw = await this.readRaw(filePath);
+        const info = await stat(filePath);
+        if (info.size > this.maxFileBytes) throw new Error(`Memory file is too large to safely load: ${filePath}`);
+        bytes += info.size;
+        document = await this.readCachedDocument(filePath, "");
       } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
         console.warn(`[opencode-persistance-memory] skipped unreadable memory file: ${error instanceof Error ? error.message : String(error)}`);
         return 0;
       }
-      if (!raw) return 0;
-      bytes += Buffer.byteLength(raw, "utf8");
-      const document = this.parseDocument(raw, "");
       const safeEntries = document.entries.filter((entry) => isVisibleEntry(entry, now));
       pending += document.entries.filter((entry) => entry.status === "pending").length;
       temporary += safeEntries.filter(isTemporaryEntry).length;
@@ -747,9 +774,31 @@ export class MemoryStore {
     return this.parseDocument(await this.readRaw(filePath), heading);
   }
 
+  private async readCachedDocument(filePath: string, heading: string): Promise<MemoryDocument> {
+    const key = path.resolve(filePath);
+    let info: Awaited<ReturnType<typeof stat>>;
+    try {
+      info = await stat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.documentCache.delete(key);
+        return { heading, manual: "", entries: [], orphans: [] };
+      }
+      throw error;
+    }
+    const cached = this.documentCache.get(key);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs && cached.size === info.size && cached.ino === info.ino) {
+      return cached.document;
+    }
+    if (info.size > this.maxFileBytes) throw new Error(`Memory file is too large to safely load: ${filePath}`);
+    const document = this.parseDocument(await readFile(filePath, "utf8"), heading);
+    this.documentCache.set(key, { mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, ino: info.ino, document });
+    return document;
+  }
+
   private async safeReadDocument(filePath: string, heading: string): Promise<MemoryDocument> {
     try {
-      return await this.readDocument(filePath, heading);
+      return await this.readCachedDocument(filePath, heading);
     } catch (error) {
       console.warn(`[opencode-persistance-memory] skipped unreadable memory file: ${error instanceof Error ? error.message : String(error)}`);
       return { heading, manual: "", entries: [], orphans: [] };
@@ -839,6 +888,7 @@ export class MemoryStore {
     await handle.close();
     try {
       await rename(tempPath, filePath);
+      this.documentCache.delete(path.resolve(filePath));
       await chmod(filePath, 0o600).catch(() => undefined);
       const directory = await open(path.dirname(filePath), "r").catch(() => undefined);
       if (directory) {
@@ -1042,7 +1092,12 @@ function isValidMetadata(value: unknown): value is ParsedMetadata {
 }
 
 function isSafeEntry(entry: MemoryEntry): boolean {
-  return checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
+  let safe = entrySafetyCache.get(entry);
+  if (safe === undefined) {
+    safe = checkForSecrets([entry.title, ...entry.tags, entry.content].join("\n")).safe;
+    entrySafetyCache.set(entry, safe);
+  }
+  return safe;
 }
 
 function isVisibleEntry(entry: MemoryEntry, now = Date.now()): boolean {
@@ -1073,8 +1128,7 @@ function formatRuleEntry(entry: MemoryEntry, scope: MemoryScope): string {
     `(${scope} · ${entry.type} · ${entry.importance}/5${entry.pinned ? " · pinned" : ""})`,
     entry.title,
   ].join(" ");
-  const full = entry.content.replace(/\s+/g, " ").trim();
-  const body = full.length > 500 ? `${full.slice(0, 499).trimEnd()}…` : full;
+  const body = entry.content.replace(/\s+/g, " ").trim();
   return neutralizeMemoryTags(`- ${meta}: ${body}`);
 }
 

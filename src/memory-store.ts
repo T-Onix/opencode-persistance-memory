@@ -3,7 +3,7 @@ import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from "nod
 import { homedir } from "node:os";
 import path from "node:path";
 import { cleanMarkdown, checkForSecrets, safeSlug, singleLine } from "./security.js";
-import { scoreMemory, similarity } from "./ranking.js";
+import { prepareQuery, scorePreparedMemory, similarityToEntry, tokenSet } from "./ranking.js";
 import { isRuleType } from "./rules.js";
 import { formatExpiry, isExpiredEntry, isTemporaryEntry, parseTtl } from "./temporary.js";
 import { MEMORY_STATUSES } from "./types.js";
@@ -115,6 +115,7 @@ export class MemoryStore {
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
   private readonly documentCache = new Map<string, CachedDocument>();
+  private readonly ensuredDirs = new Set<string>();
 
   constructor(config: StoreConfig) {
     this.rootDir = path.resolve(config.rootDir);
@@ -134,11 +135,11 @@ export class MemoryStore {
     await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
     await chmod(this.rootDir, 0o700).catch(() => undefined);
     const dirs = ["shared", "agents", "projects", "archive"];
-    for (const dir of dirs) {
+    await Promise.all(dirs.map(async (dir) => {
       const directory = path.join(this.rootDir, dir);
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await chmod(directory, 0o700).catch(() => undefined);
-    }
+    }));
   }
 
   async add(context: MemoryContext, input: AddMemoryInput): Promise<AddMemoryResult> {
@@ -150,7 +151,6 @@ export class MemoryStore {
     if (!safety.safe) throw new Error(`Memory was not saved because it appears to contain a ${safety.reason}. Remove the secret and retry.`);
 
     const target = this.targetFor(context, input.scope, input.type);
-    await this.ensureParent(target.filePath);
 
     const nowMs = Date.now();
     let expiresAt: string | undefined;
@@ -178,8 +178,9 @@ export class MemoryStore {
         return { result: { entry: duplicate, created: false, duplicateOf: duplicate.id, scope: input.scope } as AddMemoryResult, purged };
       }
 
+      const contentTokens = tokenSet(content);
       const nearDuplicate = document.entries.find((entry) =>
-        entry.status !== "rejected" && entry.type === input.type && similarity(entry.content, content) >= 0.94,
+        entry.status !== "rejected" && entry.type === input.type && similarityToEntry(entry, contentTokens) >= 0.94,
       );
       if (nearDuplicate) {
         if (purged.length) await this.writeDocument(target.filePath, document);
@@ -222,19 +223,23 @@ export class MemoryStore {
 
   async search(context: MemoryContext, options: SearchOptions): Promise<SearchResult[]> {
     const targets = this.targetsForSearch(context, options.scope ?? "current");
+    const documents = await Promise.all(targets.map(async (target) => ({
+      target,
+      document: await this.safeReadDocument(target.filePath, this.headingFor(target, context)),
+    })));
     const entries: SearchResult[] = [];
+    const query = prepareQuery(options.query);
 
-    for (const target of targets) {
-      const document = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+    for (const { target, document } of documents) {
       for (const entry of document.entries) {
         if (!isVisibleEntry(entry) || !matchesFilter(entry, options)) continue;
-        const score = scoreMemory(entry, options.query);
+        const score = scorePreparedMemory(entry, query);
         if (score > 0) entries.push({ entry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
       }
       if (document.manual.trim() && checkForSecrets(document.manual).safe) {
         const manualEntry = this.manualAsEntry(document.manual, target);
         if (!matchesFilter(manualEntry, options)) continue;
-        const score = scoreMemory(manualEntry, options.query);
+        const score = scorePreparedMemory(manualEntry, query);
         if (score > 0) entries.push({ entry: manualEntry, scope: target.scope, filePath: target.filePath, ...(target.projectRoot ? { projectRoot: target.projectRoot } : {}), score });
       }
     }
@@ -333,8 +338,9 @@ export class MemoryStore {
         );
         if (duplicate) throw new Error(`Update would duplicate ${duplicate.id}; update that memory instead.`);
 
+        const nextTokens = tokenSet(next.content);
         const nearDuplicate = comparableEntries.find((entry) =>
-          entry.type === next.type && similarity(entry.content, next.content) >= 0.94,
+          entry.type === next.type && similarityToEntry(entry, nextTokens) >= 0.94,
         );
         if (nearDuplicate) throw new Error(`Update is too similar to ${nearDuplicate.id}; update that memory instead.`);
 
@@ -411,8 +417,12 @@ export class MemoryStore {
   async standingRules(context: MemoryContext): Promise<string> {
     const now = Date.now();
     const collected: Array<{ entry: MemoryEntry; scope: MemoryScope }> = [];
-    for (const target of this.targetsForSearch(context, "current")) {
-      const doc = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+    const targets = this.targetsForSearch(context, "current");
+    const documents = await Promise.all(targets.map(async (target) => ({
+      target,
+      doc: await this.safeReadDocument(target.filePath, this.headingFor(target, context)),
+    })));
+    for (const { target, doc } of documents) {
       for (const entry of doc.entries) {
         if (isVisibleEntry(entry, now) && isRuleType(entry.type) && !isTemporaryEntry(entry)) {
           collected.push({ entry, scope: target.scope });
@@ -441,8 +451,11 @@ export class MemoryStore {
     const now = Date.now();
     const items: Array<{ entry: MemoryEntry; group: keyof typeof groups; scope: MemoryScope; rule: boolean; temporary: boolean }> = [];
 
-    for (const target of targets) {
-      const doc = await this.safeReadDocument(target.filePath, this.headingFor(target, context));
+    const documents = await Promise.all(targets.map(async (target) => ({
+      target,
+      doc: await this.safeReadDocument(target.filePath, this.headingFor(target, context)),
+    })));
+    for (const { target, doc } of documents) {
       const group = snapshotGroup(target);
       for (const entry of doc.entries) {
         if (isVisibleEntry(entry, now)) {
@@ -468,12 +481,17 @@ export class MemoryStore {
     let omitted = 0;
     const rules: string[] = [];
     const temporary: string[] = [];
-    for (const item of items) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
       if (item.rule) {
         const full = formatRuleEntry(item.entry, item.scope);
         rules.push(full);
         if (item.group === "sharedRules" || item.group === "agentRules") groups[item.group].push(full);
         continue;
+      }
+      if (remaining <= 0) {
+        omitted += items.length - index;
+        break;
       }
       const line = item.temporary
         ? formatTemporaryEntry(item.entry, item.scope, now)
@@ -754,9 +772,11 @@ export class MemoryStore {
   }
 
   private async ensureParent(filePath: string): Promise<void> {
-    const parent = path.dirname(filePath);
+    const parent = path.dirname(path.resolve(filePath));
+    if (this.ensuredDirs.has(parent)) return;
     await mkdir(parent, { recursive: true, mode: 0o700 });
     await chmod(parent, 0o700).catch(() => undefined);
+    this.ensuredDirs.add(parent);
   }
 
   private async readRaw(filePath: string): Promise<string> {
@@ -889,7 +909,6 @@ export class MemoryStore {
     try {
       await rename(tempPath, filePath);
       this.documentCache.delete(path.resolve(filePath));
-      await chmod(filePath, 0o600).catch(() => undefined);
       const directory = await open(path.dirname(filePath), "r").catch(() => undefined);
       if (directory) {
         await directory.sync().catch(() => undefined);

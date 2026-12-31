@@ -46,16 +46,28 @@ function indexEntry(entry: MemoryEntry): EntryIndex {
   return index;
 }
 
+export interface PreparedQuery {
+  tokens: string[];
+  phrase: string;
+}
+
+export function prepareQuery(query: string): PreparedQuery {
+  return { tokens: [...new Set(tokenize(query))], phrase: normalizePhrase(query) };
+}
+
 export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now()): number {
-  const queryTokens = [...new Set(tokenize(query))];
-  if (queryTokens.length === 0) return 0;
+  return scorePreparedMemory(entry, prepareQuery(query), now);
+}
+
+export function scorePreparedMemory(entry: MemoryEntry, query: PreparedQuery, now = Date.now()): number {
+  if (query.tokens.length === 0) return 0;
 
   const { title, content, tags, phrase: entryPhrase } = indexEntry(entry);
   let hits = 0;
   let titleHits = 0;
   let tagHits = 0;
 
-  for (const token of queryTokens) {
+  for (const token of query.tokens) {
     if (title.has(token)) {
       hits += 1;
       titleHits += 1;
@@ -68,16 +80,16 @@ export function scoreMemory(entry: MemoryEntry, query: string, now = Date.now())
   }
 
   if (hits === 0) return 0;
-  const coverage = hits / queryTokens.length;
-  const titleBoost = titleHits / Math.max(1, queryTokens.length);
-  const tagBoost = tagHits / Math.max(1, queryTokens.length);
+  const coverage = hits / query.tokens.length;
+  const titleBoost = titleHits / Math.max(1, query.tokens.length);
+  const tagBoost = tagHits / Math.max(1, query.tokens.length);
   const parsed = Date.parse(entry.updatedAt);
   const ageDays = Number.isFinite(parsed) ? Math.max(0, (now - parsed) / 86_400_000) : 0;
   const recency = Number.isFinite(parsed) ? 1 / (1 + ageDays / 180) : 0;
   const importance = Math.max(1, Math.min(5, entry.importance)) / 5;
   const confidence = entry.confidence === "explicit" ? 1 : entry.confidence === "verified" ? 0.9 : 0.65;
-  const phrase = normalizePhrase(query);
-  const phraseBoost = phrase && phrase.includes(" ") && queryTokens.length >= 2 &&
+  const phrase = query.phrase;
+  const phraseBoost = phrase && phrase.includes(" ") && query.tokens.length >= 2 &&
     entryPhrase.includes(phrase) ? 0.08 : 0;
 
   return Math.min(
@@ -90,11 +102,21 @@ function normalizePhrase(value: string): string {
   return value.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
 }
 
-export function similarity(left: string, right: string): number {
-  const a = new Set(tokenize(left));
-  const b = new Set(tokenize(right));
+export function tokenSet(value: string): Set<string> {
+  return new Set(tokenize(value));
+}
+
+export function similaritySets(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let intersection = 0;
   for (const token of a) if (b.has(token)) intersection += 1;
   return intersection / (a.size + b.size - intersection);
+}
+
+export function similarity(left: string, right: string): number {
+  return similaritySets(tokenSet(left), tokenSet(right));
+}
+
+export function similarityToEntry(entry: MemoryEntry, contentTokens: Set<string>): number {
+  return similaritySets(indexEntry(entry).content, contentTokens);
 }
